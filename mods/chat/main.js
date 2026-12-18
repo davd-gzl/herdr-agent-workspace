@@ -9,7 +9,7 @@ import { v_flex, h_flex, TextView, TextareaState, Textarea, Popover, HoverCard, 
 import {
   checking, exec, hc, run, props, terminals, panes, spaces, theme, settings, appHome, home,
   watchFolder, nextCommand, pickFolder, shared, setShared, closeOverlay, machines, openOverlay, notify,
-  layout, keys, window as appWindow,
+  layout, layoutOptions, keys, window as appWindow,
 } from "herdr";
 import * as fs from "fs/promises";
 import { Buffer } from "buffer";
@@ -2923,7 +2923,7 @@ export default class Chat extends View {
     if (r.code === 0 && this.presentation && !machineOf(target)) {
       try {
         const request = reviewRequest(message, target, sentAt);
-        if (request && shared("layout") === "agent-workspace-plus") {
+        if (request && shared("layout") === "agent-workspace-plus" && layoutOptions().agent_mode !== "standalone") {
           setShared("workspace.reviewPanel", request);
           run("layout.show", {id:"review-progress"});
         }
@@ -2965,7 +2965,7 @@ export default class Chat extends View {
         setShared("chat.recent", [{ folder, machine }, ...recent].slice(0, 6));
         setShared("chat.kind", kind);
         const spec = { folder, machine: machine ?? "", argv: launchArgv(kind, model, effort), ...(task ? { task } : {}) };
-        if(!machine && folder===home()+"/Projects/agent-workspace" && ["claude","codex"].includes(kind)){
+        if(!machine && layoutOptions().agent_mode !== "standalone" && folder===home()+"/Projects/agent-workspace" && ["claude","codex"].includes(kind)){
           spec.argv=[home()+"/.local/bin/ws-session","start","--id-env","HC_TERMINAL_ID",kind,"chat-options",JSON.stringify(spec.argv.slice(1))];
         }
         const extra = { started: true, model, effort };

@@ -1,21 +1,129 @@
 # Herdr Agent Workspace
 
-A Linux desktop layout for working with Claude Code, Codex and Mistral Vibe in [Herdr](https://herdr.dev). Keep a shell beside an agent, switch between chat and terminal, and handle pending publish requests from one inbox.
+A [Herdr](https://herdr.dev) layout for Linux. Keep a terminal beside a chat,
+follow a code review and handle publish requests from one inbox.
 
-![New review with three sample finder models](preview.png)
+**Standalone is the default.** Open Claude Code, Codex or Mistral Vibe in
+your own project with the CLI you already use. Each CLI keeps its own login
+and permissions. You can use chat, terminals, splits, Files and Changes
+without a broker or an `agent-workspace` checkout.
+
+**Workspace** adds broker approvals, budgeted tasks and live reviews.
+[Enable it in Herdr](INSTALL.md#3-enable-workspace-optional) once you have
+the external services.
+
+![Review timeline with two active judges, their current files and candidate counts](media/timeline.png)
+> Herdr’s **Timeline** with sample review data. The first judge has checked
+> two of six candidates and is working on candidate 5 in `keyboard.ts`.
+
+## Try it without agent-workspace
+
+Start Herdr once. Install and sign in to the CLIs you want to use.
+With Git, Python 3, Node.js 24 and `herdr-app` on your path, run the
+[offline checks](tests/check.py) in a desktop terminal.
+
+```sh
+git clone https://github.com/davd-gzl/herdr-agent-workspace.git
+cd herdr-agent-workspace
+python3 -IB tests/check.py
+```
+
+Back up any existing Chat Plus mods. Follow [step 2 of the install guide](INSTALL.md#2-copy-the-files)
+to copy the files, merge the shortcuts and select **Herdr Agent Workspace**.
+With no space open, pick an agent or a terminal to start in your home folder.
+
+![Standalone start screen with shortcuts for Claude Code, Codex, Mistral Vibe and Terminal](media/start.png)
+
+To start in a project instead, run this from that folder with Herdr open.
+
+```sh
+herdr-app do space.new --name Demo --folder "$PWD" --tab Checks
+```
+
+Use **+** to start an installed agent in that space. Open **Files** to
+browse the folder. Hover over the terminal header to split the pane.
+
+<details>
+<summary>See a fresh install in Herdr</summary>
+
+![Herdr terminal showing six native mod checks above the Files panel](media/terminal.png)
+> Herdr 0.1.21 running `python3 -IB tests/check.py` in the public checkout,
+> with no agent workspace or model accounts.
+
+</details>
 
 ## Daily use
 
-When no tab is open, click a row or press a number to start in `~/Projects/agent-workspace`. Use **1** for Claude Code, **2** for Codex, **3** for Mistral Vibe or **4** for a terminal. Number keys return to the app as soon as you leave this screen.
+### Sessions
 
-- Open **+** for an agent, terminal or one-off task with a budget. Hover over a pane header to split right, split below or close it.
-- Click an agent name in the inbox to focus its chat. Review the destination, select the requests you want and allow or deny them. Merges stay separate.
-- Start a review with one pull request, a list or a description. For a batch, check the proposed targets in chat before starting.
-- Set models and effort for **This review** or save **Defaults**. Enabling a second finder reveals an optional third. It reads both angles once per bundle and has no judging role.
-- Send `/ws:review owner/repo#283` in a local chat or use **New review**. The right panel follows the matching round once the runner writes its log. Select a run for batch requests. **Workflow** and **Findings** appear in the bottom bar only for a chat with a matching active review when the panel is closed. **Ctrl Alt W** toggles the panel. Closing it leaves the review running.
-- Click a stage to open its plan, filtered timeline or draft. Click a judge to see its scope, timing, activity, reported usage and linked verdicts. Related candidates show the recorded checks and evidence separately from attributed verdicts. Active rounds refresh once a second while open. **Done / total** shows progress per judge. For example, **2/6 reported** with **Now #5 · client.ts:74** means the judge reported two completions and is checking candidate 5. Click for its full path and completed IDs. A dash means the runner has no recorded count. File matches do not count as verdicts. Select **Show on right** in a review to follow it beside chat, then **Timeline** for the full table. Counts cover logged jobs only.
-- **New review** asks Claude to use an isolated local runner. From a writable workspace terminal, `ws-reviews run owner/repo#283` starts the same runner directly with the usual review arguments and approval gates. It stops at the report. A judge writes a small scratch checkpoint on each candidate change. This can add tool calls and tokens. The runner logs the assigned count, completed IDs and current location. Final counts use returned verdicts. Reporting is best effort. Existing runs, source-only reviews and runs using the original runner only show available batch sizes and recorded verdicts.
-- Open a past review to inspect findings, evidence and stage models. Reopen its originating chat when the transcript is available.
+On the start screen, press **1** for Claude Code, **2** for Codex, **3** for
+Mistral Vibe or **4** for a terminal. In an open space, use **+**.
+Hover over a pane header to split right, split below or close the pane.
+Switch between chat and terminal with **Ctrl + Alt + C**.
+
+### Workspace permissions and reviews
+
+In **Settings → Look**, open the layout’s card and set **Agent sessions**
+to **Workspace**. This changes future local launches. Existing terminals keep
+their permissions. If the broker fails, a managed launch stops.
+
+Open **Permissions** with **Ctrl + Alt + P**. Click an agent’s name to
+return to its chat. Check the repository, branch and outgoing changes.
+Select one or more requests to allow or deny. Decide each merge separately.
+
+![Permissions grouped by repository with a public push selected and a separate merge](media/permissions.png)
+> Herdr’s **Permissions** inbox with five sample requests sent through
+> `herdr-ask`. The preview shows the branch and changed files before approval.
+
+### Configure a review
+
+Open **New review** or send `/ws:review owner/repo#283` in a workspace chat.
+For a list or description, confirm the proposed pull requests in chat.
+Choose models and effort for **This review** or save **Defaults**.
+A second finder unlocks a third. The third reads both angles once per bundle
+and never judges findings.
+
+![New review with three sample finder models](preview.png)
+> Herdr’s **New review** editor with a sample profile. **Full** coverage
+> includes **Docs & Pages**.
+
+### Follow a review
+
+Select **Show on right** or press **Ctrl + Alt + W**. Pick a run for a batch.
+The panel follows the matching log and refreshes every second during a run.
+Closing the panel leaves the review running. **Workflow** and **Findings**
+appear in the bottom bar when the panel is closed and the chat matches an
+active review.
+
+Open **Timeline** to see the table. Click a stage for its plan, jobs or draft.
+Click a judge for its scope, activity, usage and verdicts. **Done / total**
+counts reported candidates. A dash means the runner has no recorded count.
+Matching a file alone never counts as a verdict.
+
+Open **Findings** to see the evidence. From **History & stats**, you can
+revisit a review and reopen its chat if the transcript is available.
+
+![Confirmed calendar finding with the finder, judge and three test outcomes](media/finding.png)
+> Herdr’s **Findings** view with sample evidence. The test expected February
+> 28, observed March 3 and returned February 28 after the fix.
+
+<details>
+<summary>Runner commands and progress reporting</summary>
+
+**New review** asks Claude to use an isolated local runner. From a writable
+workspace terminal, `ws-reviews run owner/repo#283` starts the runner directly
+with its usual arguments and approval checks. It stops at the report.
+
+A judge can report each candidate change. These updates cost tool calls and
+tokens. The log records the assigned count, completed IDs and current location.
+Final counts use returned verdicts. Older runs, source-only reviews and runs
+using the original runner may show only batch sizes and recorded verdicts.
+
+</details>
+
+### Keyboard shortcuts
+
+**C** and **S** work in both modes. The other shortcuts require Workspace.
 
 | Ctrl + Alt + | Action |
 | --- | --- |
@@ -29,35 +137,35 @@ When no tab is open, click a row or press a number to start in `~/Projects/agent
 
 ## What you need
 
-This is an integration for an existing workspace. It includes the frontend and the local adapters. It does **not** include a workspace checkout, a session broker, model accounts, speech weights or any review history.
+Install the [desktop files](INSTALL.md) first. The broker, review workspace,
+model accounts, speech weights and review history are separate.
 
 | Component | Dependency |
 | --- | --- |
 | Desktop | Herdr App 0.1.21 with the shipped Sheet mods, `hc` and `~/.local/bin/herdr-app` |
-| Local commands | Linux, Python 3, Node.js 24, Git and GNU patch |
-| Agent sessions | An asynchronous `agent-os session` broker with `libexec/inside/ws-status`, its publishing wrappers, and the CLIs you use |
-| Reviews | A trusted `~/Projects/agent-workspace` with the `/ws:review` command, `models.json`, `workspace.json`, `skills/scripts` and `tools/paseo-plugin/server/rounds.ts` |
+| Standalone | Linux, Python 3 and a signed-in `claude`, `codex` or `vibe` on Herdr’s path |
+| Offline checks | Git, Python 3 and Node.js 24 |
+| Workspace broker | An asynchronous `agent-os session` broker with `libexec/inside/ws-status` and its publishing wrappers |
+| Workspace reviews | Git, Node.js 24, GNU patch and a trusted `~/Projects/agent-workspace` with the `/ws:review` command, `models.json`, `workspace.json`, `skills/scripts` and `tools/paseo-plugin/server/rounds.ts` |
 | Dictation | PipeWire's `pw-record`, a Python environment with NumPy and pywhispercpp, and the Whisper base model |
 
-The **+** menu uses the broker for supported local agents. Configure it before launching agents here. An unavailable broker can prevent those sessions from opening. Existing native terminals do not acquire broker permissions by switching views.
-
-The dashboard reads the workspace runner’s locks and logs. The bundled sandbox mounts the workspace read-only. Starting a chat alone cannot create review artifacts there. Stage details require a runner that can write to the monitored workspace.
-
-## Try it
-
-Run the offline tests in the checkout. With Herdr installed this also runs its native mod checks.
-
-```sh
-python3 -IB tests/check.py
-```
-
-For a fresh setup, follow [the installation steps](INSTALL.md). The mod names overlap with Chat Plus. Keep a backup if you already use that layout.
+An empty workspace folder cannot supply the [model resolver](adapters/review_options.py#L40-L45)
+or the [review reader](adapters/round.mjs#L6-L7). The dashboard reads the
+runner’s locks and logs. Managed sessions mount the workspace read-only.
+The runner needs write access to record progress there.
 
 ## Costs and data
 
-The default review threshold is a **$50 estimate**. A lower preset requests a plan first. An unavailable estimate calls for confirmation. This does not cap the total cost across agents. The separate one-off task action passes a dollar limit to the supported Claude or Vibe CLI.
+The default review threshold is a **$50 estimate**. A lower preset requests
+a plan first. An unavailable estimate calls for confirmation. The threshold
+does not cap total spending. For a single Claude or Vibe task, **+** →
+**Run with budget** passes a [dollar limit](adapters/ws-budget#L12-L13)
+to the CLI in the local workspace.
 
-The mods run local programs and read session transcripts, usage and review files. Agent CLIs can contact their providers. Read [the integration notes](INSTALL.md) before enabling the launcher or voice input.
+The mods run local programs and read session transcripts, usage and review
+files. Agent CLIs can contact their providers. Read the
+[integration notes](INSTALL.md#3-enable-workspace-optional) before enabling the
+launcher or voice input.
 
 ## Credits
 

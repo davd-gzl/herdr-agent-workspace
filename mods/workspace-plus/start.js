@@ -1,6 +1,11 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, home, layout, run, shared, spaces } from "herdr";
+import { checking, home, layout, layoutOptions, run, shared, spaces } from "herdr";
+
+// Layouts predating this option already use the broker. Never infer direct
+// access from a failed broker check or a missing workspace.
+export const standalone = () => layoutOptions().agent_mode === "standalone";
+export const initialFolder = () => standalone() ? home() : home()+"/Projects/agent-workspace";
 
 const choices = [
   ["claude", "Claude Code"],
@@ -40,19 +45,19 @@ export class Start {
     if (!choices[index] || this.opening || !empty()) return;
     const [id] = choices[index];
     const space = spaces().find(s => s.active);
-    const args = id === "shell" ? {} : {argv:[
+    const args = id === "shell" ? {} : {argv:standalone() ? [id] : [
       home()+"/.config/herdr-app/mods/workspace-plus/bin/ws-session",
       "start", "--id-env", "HC_TERMINAL_ID", id,
     ]};
     this.opening = true;
     cx.timer.after(1500, () => { this.opening = false; });
     if (space) run("tab.new", {space:space.id, ...args});
-    else run("space.new", {machine:"", folder:home()+"/Projects/agent-workspace", ...args});
+    else run("space.new", {machine:"", folder:initialFolder(), ...args});
   }
 
   render(t) {
     const space = spaces().find(s => s.active);
-    const directory = space?.folder || home()+"/Projects/agent-workspace";
+    const directory = space?.folder || initialFolder();
     const folder = directory.startsWith(home()+"/") ? "~"+directory.slice(home().length) : directory;
     const rows = choices.map(([id, label], i) => {
       const icon = id === "vibe"
@@ -76,7 +81,8 @@ export class Start {
       .items_center().justify_center().px(14)
       .child(v_flex().w_full().max_w(322).min_w(0).gap(2)
         .child(div().px(10).text_size(19).font_semibold().child("New session"))
-        .child(div().px(10).pb(10).truncate().text_size(12).text_color(t.muted).child(folder))
+        .child(div().px(10).pb(10).truncate().text_size(12).text_color(t.muted)
+          .child((directory===home()?"~":folder)+(standalone()?"  ·  Local CLI permissions":"  ·  Workspace broker")))
         .children(rows));
   }
 }

@@ -1,12 +1,12 @@
 # Install on Linux
 
-These instructions use Herdr's default config directory. Use a trusted copy. Keep the host callback and its Python imports outside directories writable by sandboxed agents.
+These instructions use Herdr's default config directory. **Standalone** launches local CLIs with their normal permissions. **Workspace** adds the broker and reviews in step 3.
 
 ## 1. Check dependencies
 
-Start Herdr once so it installs its built-in mods. Verify that `herdr-app --version` and `hc --help` work. Review [the required services](README.md#what-you-need).
+Start Herdr once so it installs its built-in mods. Verify that `~/.local/bin/herdr-app --version`, `hc --help` and `python3 --version` work. Install and sign in to any of `claude`, `codex` and `vibe` you plan to use. Herdr needs to find them on its path.
 
-The session launcher looks for an asynchronous broker at `~/Projects/agent-os` or `~/.local/share/agent-workspace/session-broker`. The broker needs its own working publishing wrappers. The review adapter imports the workspace's existing reader and model resolver. Only point these paths at trusted code.
+**Upgrading a managed install?** Keep your existing layout file to retain broker routing. If you replace it with the new layout, select **Workspace** before launching another agent. A new layout defaults to direct access.
 
 ## 2. Copy the files
 
@@ -21,7 +21,7 @@ For a fresh install, run this from the repository root. It checks for name colli
   layout=agent-workspace-plus.json
   test -d "$app/mods/sheet-pane"
   test -d "$app/mods/sheet-side"
-  for target in "$app/layouts/$layout" "$app/mods"/{chat,chat-file,chat-preview,workspace-plus,workspace-menu,workspace-tabs} "$bin"/{ws-reviews,ws-dictate,ws-usage,ws-budget,ws-session,herdr-ask}; do
+  for target in "$app/layouts/$layout" "$app/mods"/{chat,chat-file,chat-preview,workspace-plus,workspace-menu,workspace-tabs} "$bin"/{ws-dictate,ws-usage}; do
     if test -e "$target" || test -L "$target"; then echo "Already exists: $target"; exit 1; fi
   done
   for file in adapters/*; do
@@ -32,21 +32,46 @@ For a fresh install, run this from the repository root. It checks for name colli
   cp -R adapters/. "$host/"
   cp -R mods/. "$app/mods/"
   cp "layouts/$layout" "$app/layouts/"
-  for tool in ws-reviews ws-dictate ws-usage ws-budget; do
+  for tool in ws-dictate ws-usage; do
     ln -s "$host/$tool" "$bin/$tool"
   done
-  "$app/mods/workspace-plus/bin/install"
 )
 ```
 
 Merge the single layout section from `keys.json` into the existing `~/.config/herdr-app/keys.json`. Preserve other sections and shortcuts. Select **Herdr Agent Workspace** in Herdr's layout picker. To go back, switch to the previous layout.
 
-## 3. Verify the connections
+That completes Standalone setup. The directory `~/.local/share/agent-workspace` contains the bundled adapters, including the local transcript reader. It works without a workspace checkout. Start a chat, split it beside a terminal and switch views with **Ctrl + Alt + C**.
+
+## 3. Enable Workspace (optional)
+
+Check the [workspace requirements](README.md#what-you-need). The launcher looks for an asynchronous broker at `~/Projects/agent-os` or `~/.local/share/agent-workspace/session-broker`. The broker needs working publishing wrappers. Reviews use the reader and model resolver from `~/Projects/agent-workspace`. Keep the host callback and its Python imports outside directories writable by sandboxed agents.
+
+Link the extra commands once, after step 2.
+
+```bash
+(
+  set -eu
+  bin="$HOME/.local/bin"
+  host="$HOME/.local/share/agent-workspace"
+  for target in "$bin"/{ws-reviews,ws-budget,ws-session,herdr-ask}; do
+    if test -e "$target" || test -L "$target"; then echo "Already exists: $target"; exit 1; fi
+  done
+  "$HOME/.config/herdr-app/mods/workspace-plus/bin/install"
+  for tool in ws-reviews ws-budget; do
+    ln -s "$host/$tool" "$bin/$tool"
+  done
+)
+```
+
+In **Settings → Look**, open **Herdr Agent Workspace** and choose **Agent sessions → Workspace**. The start page should say **Workspace broker**. New local Claude Code, Codex and Vibe sessions use the broker. If it is missing, startup fails. Changing modes leaves existing processes alone. Finish pending approvals before switching to Standalone because that hides the inbox.
 
 - `~/.local/bin/ws-session list` reports live sessions and pending broker requests. The callback is `~/.local/bin/herdr-ask`. A click answers one pending request. The external broker controls the timeout and the actual operation.
 - `~/.local/bin/ws-reviews config` resolves the workspace's model list. The third finder extension applies to an isolated copy of the runner. If the patch no longer matches, leave the third finder off until the extension is updated.
 - For Vibe, the launcher expects `~/.local/bin/vibe` to resolve to a Python environment with a linked interpreter. It uses the desktop provider login, a one-use local socket and selected account, trust and preference files. Sessions using this integration receive access to the configured Vibe account.
-- For voice, put the virtual environment at `~/.local/share/agent-workspace/voice/env` and the weights at `~/.local/share/agent-workspace/voice/ggml-base.bin`. Dictation inserts draft text. Review it before sending.
 - Session data lives under `~/.local/state/agent-workspace`. Do not copy it into the repo. The approval inbox uses `/run/user/<uid>/ws-approvals`.
 
-**First test** — open a disposable chat, split it beside a terminal, toggle the view, and preview a review plan. Verify the repository and branch in the inbox before allowing any real publish.
+Open the local workspace and preview a review plan. Verify the repository and branch in the inbox before allowing any real publish.
+
+## 4. Dictation in either mode (optional)
+
+Put the virtual environment at `~/.local/share/agent-workspace/voice/env` and the weights at `~/.local/share/agent-workspace/voice/ggml-base.bin`. Dictation inserts draft text. Review it before sending.

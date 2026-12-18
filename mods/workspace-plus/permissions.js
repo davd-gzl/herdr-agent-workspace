@@ -1,4 +1,5 @@
 import {agents,focused,panes,exec,home,run,setShared,shared,openOverlay,closeOverlay,settings} from "herdr";
+import {standalone} from "./start.js";
 import {div,svg} from "gpui-kit";
 import {h_flex,v_flex,Input,InputState,ScrollHandle} from "gpui-base";
 
@@ -73,7 +74,7 @@ export class Permissions {
       .sort((a,b)=>(this.order?.get(a.id)??Infinity)-(this.order?.get(b.id)??Infinity)||(a.created||0)-(b.created||0)||a.id.localeCompare(b.id));
   }
   poll(cx){
-    if(this.polling||this.sending)return;
+    if(standalone()||this.polling||this.sending)return;
     this.polling=true;
     const epoch=this.epoch;
     cx.spawn(async cx=>{

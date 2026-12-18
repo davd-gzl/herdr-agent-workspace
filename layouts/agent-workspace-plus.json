@@ -5,6 +5,22 @@
     "version": "0.1.21"
   },
   "options": {
+    "agent_mode": {
+      "kind": "choice",
+      "label": "Agent sessions",
+      "description": "Standalone uses your local CLI permissions. Workspace requires the session broker and enables approvals and reviews. Applies to new sessions.",
+      "default": "standalone",
+      "choices": [
+        { "value": "standalone", "label": "Standalone" },
+        { "value": "workspace", "label": "Workspace" }
+      ],
+      "set": {
+        "standalone": {
+          "desk": { "hidden": true },
+          "review-progress": { "hidden": true }
+        }
+      }
+    },
     "pane_gaps": {
       "kind": "choice",
       "label": "Pane gaps",

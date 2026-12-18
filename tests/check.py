@@ -19,6 +19,10 @@ import publish
 
 def check_layout():
     data = json.loads((root / "layouts/agent-workspace-plus.json").read_text())
+    mode = data["options"]["agent_mode"]
+    assert mode["default"] == "standalone"
+    assert {item["value"] for item in mode["choices"]} == {"workspace", "standalone"}
+    assert mode["set"] == {"standalone": {"desk": {"hidden": True}, "review-progress": {"hidden": True}}}
     ids = set()
 
     def walk(node):
@@ -58,6 +62,22 @@ def check_layout():
     subprocess.run(["node", root / "tests/progress.mjs"], check=True)
 
 
+def check_missing_broker():
+    # A managed launch in an empty home must stop before invoking any CLI.
+    with tempfile.TemporaryDirectory() as tmp:
+        host = Path(tmp) / ".local/share/agent-workspace"
+        host.parent.mkdir(parents=True)
+        host.symlink_to(root / "adapters")
+        for agent in ("claude", "codex", "vibe"):
+            result = subprocess.run(
+                [sys.executable, "-IB", mods / "workspace-plus/bin/ws-session", "start", agent],
+                env={"HOME": tmp, "PATH": "/usr/bin:/bin"}, cwd=tmp,
+                capture_output=True, text=True, timeout=5,
+            )
+            assert result.returncode != 0
+            assert result.stderr.strip() == "Install agent-os with asynchronous session support (ws-status)", result.stderr
+
+
 def check_inbox():
     # Redirect both implementations before making a single request.
     with tempfile.TemporaryDirectory() as tmp:
@@ -88,6 +108,7 @@ def check_inbox():
 
 if __name__ == "__main__":
     check_layout()
+    check_missing_broker()
     check_inbox()
     print("Layout, shortcuts and isolated approval checks passed")
     if shutil.which("herdr-app"):

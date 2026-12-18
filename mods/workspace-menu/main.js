@@ -1,7 +1,7 @@
 // Adapted from Herdr App 0.1.21 new-menu for session routing, pane splits and budgeted tasks.
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { checking, home, theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from "herdr";
+import { checking, home, theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared, layoutOptions } from "herdr";
 
 // The last agents each machine reported, shown at once while knownAgents() checks again.
 const KNOWN = "new-menu.agents";
@@ -93,6 +93,12 @@ export default class NewMenu extends View {
       setShared("workspace.splitChat",{...split,shell:!argv,until:Date.now()+20000});
       run("pane.split", {pane:split.pane, direction, ...(argv ? {argv} : {})});
     };
+    const launch = (argv, workspace) => {
+      if (split) return beside(argv);
+      const args = argv ? {argv} : {};
+      if (space) run("tab.new", {space:space.id, ...args});
+      else run("space.new", {machine:"", folder:workspace ? home()+"/Projects/agent-workspace" : home(), ...args});
+    };
     const chatAgent = agent => {
       const tool=agent.run?.[0]?.split("/").pop();
       return ({"claude-code":"claude",claude:"claude",codex:"codex",vibe:"vibe"})[agent.key] ||
@@ -100,12 +106,11 @@ export default class NewMenu extends View {
     };
     const startAgent = agent => {
       const id=chatAgent(agent);
-      const scoped = space && !space.machine && id;
+      const scoped = !space?.machine && id && layoutOptions().agent_mode !== "standalone";
       const argv = scoped ? [home()+"/.config/herdr-app/mods/workspace-plus/bin/ws-session","start","--id-env","HC_TERMINAL_ID",id] : agent.run;
-      if (split) return beside(argv);
-      run("tab.new", {space:space?.id, argv});
+      launch(argv,scoped);
     };
-    const local=space?.folder===home()+"/Projects/agent-workspace" && !space.machine;
+    const local=layoutOptions().agent_mode!=="standalone" && space?.folder===home()+"/Projects/agent-workspace" && !space.machine;
     const installed = this.agents.filter(a => a.installed && (!split || chatAgent(a)));
     const choices = split || this.failed ? installed : [...installed, ...this.agents.filter(a => !a.installed).slice(0, 2)];
     const rows = Math.max(1, choices.length + (this.failed ? 1 : 0));
@@ -118,7 +123,7 @@ export default class NewMenu extends View {
         closeOverlay(props().overlay);
         startAgent(agent);
       })
-      .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => split ? beside() : run("tab.new", { space: space?.id }), shortcut(split ? "pane.split:"+direction : "tab.new")))
+      .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => launch(null,layoutOptions().agent_mode!=="standalone"), shortcut(split ? "pane.split:"+direction : "tab.new")))
       .child(div().px(9).pt(8).pb(4).text_size(11).text_color(t.dim).child(split ? "Split "+direction+" with" : "Start an agent"))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,

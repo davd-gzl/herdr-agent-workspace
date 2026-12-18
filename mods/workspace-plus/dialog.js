@@ -1,5 +1,6 @@
 import {elapsed,followReview,openProgress} from "./progress.js";
 import {ReviewEditor} from "./editor.js";
+import {standalone} from "./start.js";
 import {dayMonth} from "./dates.js";
 import {mic} from "./voice.js";
 import {settings} from "herdr";
@@ -9,7 +10,7 @@ import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui
 import { agents, panes, terminals, shared, setShared, closeOverlay, exec, focused, home, openOverlay, props, run, spaces, theme } from "herdr";
 
 const root = () => home()+"/Projects/agent-workspace";
-const local = () => spaces().find(s=>s.active && !s.machine && s.folder===root());
+const local = () => !standalone() && spaces().find(s=>s.active && !s.machine && s.folder===root());
 const session = () => home()+"/.config/herdr-app/mods/workspace-plus/bin/ws-session";
 const labels = {claude:"Claude Code",codex:"Codex",vibe:"Mistral Vibe"};
 const titles = {budget:"Run with budget",new:"New review",archive:"Review history & statistics",detail:"Review"};

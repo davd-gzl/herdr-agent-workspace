@@ -9,7 +9,8 @@ const calls=[], clicks=new Map(), timers=[];
 const state={layout:"agent-workspace-plus"};
 const element = () => {
   let id;
-  const stub=new Proxy({}, {get:(_,name)=>(value)=>{
+  const stub=new Proxy({}, {get:(_,name)=>(value,callback)=>{
+    if(name==="when" && value)callback(stub);
     if(name==="id")id=value;
     if(name==="on_key_down")keyDown=value;
     if(name==="on_click")clicks.set(id,value);
@@ -22,7 +23,9 @@ const cx={
   timer:{every:(_,cb)=>{sync=cb;},after:(_,cb)=>{release=cb;}},
   spawn:cb=>timers.push(cb(cx)), notify(){}, stop_propagation(){}
 };
+let agentMode="workspace";
 const api={
+  layoutOptions:()=>({agent_mode:agentMode}),
   layout:()=>stack, spaces:()=>spaces, panes:()=>panes, checking:()=>false,
   home:()=>"/example", shared:k=>state[k], setShared:(k,v)=>{state[k]=v;},
   run:(cmd,args)=>{if(cmd==="layout.select")stack.active=args.child;else calls.push([cmd,args]);},
@@ -34,7 +37,7 @@ const api={
 };
 function load(name,expression){
   const src=readFileSync(new URL("../mods/workspace-plus/"+name+".js",import.meta.url),"utf8");
-  return new Function(...Object.keys(api),src.replace(/^import .*;$/gm,"").replaceAll("export ","")+"\nreturn "+expression)(...Object.values(api));
+  return new Function(...Object.keys(api),src.replace(/^import .*;$/gm,"").replace(/^export (?:default )?/gm,"")+"\nreturn "+expression)(...Object.values(api));
 }
 const follow=load("split","followTab"), Start=load("start","Start"), owner={};
 follow(owner,cx);
@@ -53,6 +56,17 @@ for(const [i,id] of ["claude","codex","vibe","shell"].entries()){
   release();clicks.get("launch-"+id)({},cx);release();
   assert.deepEqual(calls.splice(0),[["space.new",args]]);
 }
+agentMode="standalone";
+for(const [i,id] of ["claude","codex","vibe","shell"].entries()){
+  const args={machine:"",folder:"/example"};
+  if(id!=="shell")args.argv=[id];
+  key(String(i+1));release();
+  assert.deepEqual(calls.splice(0),[["space.new",args]]);
+}
+agentMode=undefined;
+key("2");release();
+assert.equal(calls.pop()[1].argv[0],"/example/.config/herdr-app/mods/workspace-plus/bin/ws-session");
+agentMode="workspace";
 spaces=[{id:"one",active:true,tabs:[{active:true,id:"tab"}]}];
 panes=[{tab:"tab",pane:"pane",terminal:"t1",app:null}];
 sync();key("1");follow(owner,cx);
@@ -79,4 +93,69 @@ assert.equal(stack.active,"main");
 assert.equal(calls.length,0);
 spaces=[];key("2");
 assert.equal(calls.length,0);
+// Exercise the native + menu and pane splits with the same installed CLIs.
+let split=null;
+Object.assign(api,{View:class {},theme:()=>({}),keys:()=>[],window:()=>({}),
+  props:()=>({split}),closeOverlay(){}});
+const NewMenu=load("../workspace-menu/main","NewMenu");
+const picker=new NewMenu();
+picker.agents=["claude","codex","vibe"].map(id=>({
+  key:id==="claude"?"claude-code":id,installed:true,run:["/bin/"+id,"--example"]
+}));
+const space={id:"project",active:true,folder:"/project",tabs:[{active:true,id:"tab"}]};
+spaces=[space];
+panes=[{tab:"tab",pane:"pane",terminal:"t2"}];
+for (agentMode of ["standalone","workspace"]) {
+  for(const agent of picker.agents){
+    const id=agent.run[0].split("/").pop();
+    const argv=agentMode==="standalone"?agent.run:[
+      "/example/.config/herdr-app/mods/workspace-plus/bin/ws-session","start","--id-env","HC_TERMINAL_ID",id
+    ];
+    split=null;
+    picker.render();clicks.get(agent.key)();
+    assert.deepEqual(calls.splice(0),[["tab.new",{space:"project",argv}]]);
+    split={...panes[0],direction:"down"};
+    picker.render();clicks.get(agent.key)();
+    assert.deepEqual(calls.splice(0),[["pane.split",{pane:"pane",direction:"down",argv}]]);
+  }
+}
+split=null;
+space.folder="/example/Projects/agent-workspace";
+for (agentMode of ["standalone","workspace"]) {
+  clicks.clear();
+  picker.render();
+  assert.equal(clicks.has("budget"),agentMode==="workspace");
+  spaces=[];
+  picker.render();
+  clicks.get("terminal")();
+  const folder=agentMode==="workspace"?space.folder:"/example";
+  assert.deepEqual(calls.splice(0),[["space.new",{machine:"",folder}]]);
+  clicks.get("claude-code")();
+  const argv=agentMode==="standalone"?picker.agents[0].run:[
+    "/example/.config/herdr-app/mods/workspace-plus/bin/ws-session","start","--id-env","HC_TERMINAL_ID","claude"
+  ];
+  assert.deepEqual(calls.splice(0),[["space.new",{machine:"",folder,argv}]]);
+  spaces=[space];
+}
+space.machine="remote";
+picker.render();clicks.get("codex")();
+assert.deepEqual(calls.splice(0),[["tab.new",{space:"project",argv:picker.agents[1].run}]]);
+// A hidden sidebar can still receive timer ticks when the layout option changes.
+api.standalone=load("start","standalone");
+api.Permissions=load("permissions","Permissions");
+const Desk=load("main","Desk");
+const desk=new Desk(),ticks=[];
+let jobs=0;
+const clock={spawn:()=>{jobs++;},timer:{every:(_,tick)=>ticks.push(tick)}};
+function poll(){for(const tick of ticks)tick(clock);}
+agentMode="standalone";
+desk.init({},clock);poll();
+assert.equal(jobs,0);
+agentMode="workspace";poll();
+assert.equal(jobs,2);
+desk.busy=desk.permissions.polling=false;
+desk.lastRefresh=0;
+agentMode="standalone";poll();
+assert.equal(jobs,2);
 console.log("Empty workspace, clicks, keys, scoped launch, stale owner and last-tab checks passed");
+console.log("Standalone, broker, split and remote launch checks passed");

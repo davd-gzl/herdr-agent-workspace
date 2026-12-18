@@ -17,8 +17,11 @@ def broker_paths():
         workspace = here/"session-broker"
     checkout = home/"Projects/agent-os"
     candidates = [checkout, here/"session-broker"]
-    if not any((p/"libexec/inside/ws-status").is_file() for p in candidates):
-        listing = subprocess.check_output(["git", "-C", str(checkout), "worktree", "list", "--porcelain"], text=True)
+    if (checkout/".git").exists() and not any((p/"libexec/inside/ws-status").is_file() for p in candidates):
+        try:
+            listing = subprocess.check_output(["git", "-C", str(checkout), "worktree", "list", "--porcelain"], text=True)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError("Could not read agent-os worktrees. Check the session broker installation.") from exc
         for tree in listing.split("\n\n"):
             if "branch refs/heads/session-broker" in tree.splitlines():
                 candidates.append(Path(tree.splitlines()[0].removeprefix("worktree ")))

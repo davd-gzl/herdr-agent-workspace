@@ -1,14 +1,14 @@
 import {dayMonth} from "./dates.js";
 import {ReviewPanel} from "./review-panel.js";
 import {openProgress,pendingReviews,phase} from "./progress.js";
-import {Start} from "./start.js";
+import {Start, initialFolder, standalone} from "./start.js";
 import {Chat} from "./chat.js";
 import {followTab, mode, toggle, header} from "./split.js";
 import {Permissions,openPermissions} from "./permissions.js";
 import { Dialog, show } from "./dialog.js";
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, checking, exec, focused, panes, openOverlay, home, layout, nextCommand, props, run, settings, setShared, shared, spaces, theme } from "herdr";
+import { agents, checking, exec, focused, panes, openOverlay, home, layout, nextCommand, notify, props, run, settings, setShared, shared, spaces, theme } from "herdr";
 
 const icon = (name, size=14) => svg("mods/workspace-chrome/" + name + ".svg").size(size).flex_none();
 const shortcut={"new": "Ctrl Alt R", "archive": "Ctrl Alt H", "latest": "Ctrl Alt W", "findings": "Ctrl Alt F", "bounds": "Ctrl Alt B", "timeline": "Ctrl Alt T", "read": "Ctrl Alt J", "masters": "Ctrl Alt P", "panes": "Ctrl Alt S", "budget": "Ctrl Alt D", "chat": "Ctrl Alt C", "custom": "Ctrl Alt M"};
@@ -36,6 +36,9 @@ function chatRound() {
   return matches.length===1?matches[0].path:null;
 }
 function action(key) {
+  if (standalone() && !["chat","panes","terminal","changes","files"].includes(key)) {
+    return notify({title:"Workspace integration required",body:"After configuring the broker and reviews, choose Workspace in Settings → Look → Agent sessions.",level:"warning"});
+  }
   const section={bounds:"Bounds",timeline:"Workflow",read:"Read"}[key];
   const selected=!node("review-progress")?.hidden && shared("workspace.reviewPanel")?.path;
   const current=selected||chatRound()||shared("workspace.liveRound");
@@ -55,6 +58,7 @@ function action(key) {
     const tab = space?.tabs.find(t => t.name === "Terminal" && t.named);
     if (tab) run("tab.select", {id:tab.id});
     else if (space) run("tab.new", {name:"Terminal", folder:space.folder});
+    else run("space.new", {machine:"",folder:initialFolder()});
   } else if (key === "changes" || key === "files") {
     const dock = node("panel");
     if (!dock.hidden && node("panel-body").active === key) run("layout.hide", {id:dock.id});
@@ -70,7 +74,7 @@ function action(key) {
 
 export default class Desk extends View {
   init(_props, cx) {
-    if (props()?.reviewPanel) {this.reviewPanel=new ReviewPanel(cx,node);return;}
+    if (props()?.reviewPanel) {this.reviewPanel=new ReviewPanel(cx,id=>standalone()?{hidden:true}:node(id));return;}
     if (props()?.start) {this.start=new Start(cx);return;}
     if (props()?.head) {this.header=props();return;}
     if (props()?.chat) {this.chat=new Chat(cx);return;}
@@ -99,7 +103,8 @@ export default class Desk extends View {
   }
 
   refresh(cx) {
-    if (this.busy) return;
+    // Herdr keeps hidden blocks alive when an option changes.
+    if (standalone() || this.busy) return;
     this.lastRefresh=Date.now();
     this.busy = true;
     cx.spawn(async cx => {
@@ -131,7 +136,7 @@ export default class Desk extends View {
 
   toolbar(t) {
     const width=this.barWidth??1000;
-    const reviewTools=!!node("review-progress")?.hidden && !!chatRound();
+    const reviewTools=!standalone() && !!node("review-progress")?.hidden && !!chatRound();
     const tool=(key,glyph,name)=>{
       const label=width>=840 || (width>=400 && key==="new");
       return h_flex().id("tool-"+key).h(28).px(width<400?5:8).gap(8).rounded(7).items_center().cursor_pointer().flex_none()
@@ -145,8 +150,8 @@ export default class Desk extends View {
       .child(tool("chat","monitor",mode()==="chat"?"Show CLI":"Show chat"))
       .child(tool("terminal","terminal","Terminal"))
       .child(div().flex_1())
-      .child(tool("new","square-pen","New review"))
-      .child(tool("archive","clock","History & stats"))
+      .when(!standalone(),e=>e.child(tool("new","square-pen","New review"))
+        .child(tool("archive","clock","History & stats")))
       .when(reviewTools,e=>e.child(tool("latest","layers","Workflow"))
         .child(tool("findings","git-compare","Findings")));
   }
@@ -217,6 +222,7 @@ export default class Desk extends View {
     if (this.inbox) return this.inbox.full(t);
     if (this.dialog) return this.dialog.render();
     if (this.bar) return this.toolbar(t);
+    if (standalone()) return div();
     const {reviews,decisions} = this.data;
     const live = reviews.filter(r=>r.active).length;
     const note = text => div().px(8).py(5).text_size(11.5).text_color(t.muted).flex_none().child(text);
