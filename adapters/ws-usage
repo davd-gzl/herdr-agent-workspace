@@ -1,0 +1,26 @@
+#!/usr/bin/python3 -I
+"""Read Claude Code usage through the CLI, without a prompt. Return only rate windows."""
+import json,subprocess,sys,pathlib,os,fcntl,time,tempfile
+dir=pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")/"ws-usage"
+dir.mkdir(parents=True,exist_ok=True,mode=0o700)
+path=dir/"claude.json"
+with (dir/"lock").open("a") as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    if path.exists() and time.time()-path.stat().st_mtime<55:
+        print(path.read_text());sys.exit()
+    request={"type":"control_request","request_id":"usage","request":{"subtype":"get_usage"}}
+    proc=subprocess.run(["claude","-p","--input-format","stream-json","--output-format","stream-json","--verbose","--no-session-persistence"],
+        input=json.dumps(request)+"\n",text=True,capture_output=True,timeout=26)
+    for line in proc.stdout.splitlines():
+        try:r=json.loads(line)
+        except ValueError:continue
+        if r.get("type")!="control_response":continue
+        value=r.get("response",{}).get("response") or {}
+        limits=value.get("rate_limits") or {}
+        windows={k:{field:v.get(field) for field in ("utilization","resets_at")} for k,v in limits.items()
+                 if k in ("five_hour","seven_day","seven_day_opus","seven_day_sonnet") and isinstance(v,dict) and isinstance(v.get("utilization"),(int,float))}
+        if windows:
+            data=json.dumps(dict(rate_limits=windows,subscription_type=value.get('subscription_type'),at=int(time.time()*1000)))
+            path.write_text(data)
+            print(data);sys.exit()
+    sys.exit("Usage unavailable")

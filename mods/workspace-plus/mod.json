@@ -1,0 +1,74 @@
+{
+  "place": "none",
+  "title": "Herdr Agent Workspace",
+  "palette": [
+    {
+      "title": "Toggle reviews",
+      "command": "workspace-plus.reviews"
+    },
+    {
+      "title": "Toggle needs you",
+      "command": "workspace-plus.needs"
+    },
+    {
+      "title": "Toggle Git changes",
+      "command": "workspace-plus.changes"
+    },
+    {
+      "title": "Toggle files",
+      "command": "workspace-plus.files"
+    },
+    {
+      "title": "Workspace terminal",
+      "command": "workspace-plus.terminal"
+    },
+    {
+      "title": "New review",
+      "command": "workspace-plus.new"
+    },
+    {
+      "title": "Review history",
+      "command": "workspace-plus.archive"
+    },
+    {
+      "title": "Sessions & permissions",
+      "command": "workspace-plus.masters"
+    },
+    {
+      "title": "Open latest review",
+      "command": "workspace-plus.latest"
+    },
+    {
+      "title": "Switch Chat / CLI",
+      "command": "workspace-plus.chat"
+    },
+    {
+      "title": "Latest review findings",
+      "command": "workspace-plus.findings"
+    },
+    {
+      "title": "Run with budget",
+      "command": "workspace-plus.budget"
+    },
+    {
+      "title": "Split or remove chat pane",
+      "command": "workspace-plus.panes"
+    },
+    {
+      "title": "Customize a new review",
+      "command": "workspace-plus.custom"
+    },
+    {
+      "command": "workspace-plus.read",
+      "title": "Read findings in order"
+    },
+    {
+      "command": "workspace-plus.timeline",
+      "title": "Review timeline"
+    },
+    {
+      "command": "workspace-plus.bounds",
+      "title": "Review bounds"
+    }
+  ]
+}

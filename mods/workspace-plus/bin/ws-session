@@ -1,0 +1,17 @@
+#!/usr/bin/python3 -I
+"""Keep the host's review, budget, chat and CLI argument handling."""
+from pathlib import Path
+import runpy
+import sys
+
+sys.dont_write_bytecode = True
+host = Path.home()/".local/share/agent-workspace"
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(host)]
+import launch
+import approvals
+import publish
+
+# The installed session front end imports approvals.api and launch.launch.
+# Keep the old API available to drain questions from pre-upgrade sessions.
+approvals.api = publish.api
+runpy.run_path(str(host/"session.py"), run_name="__main__")

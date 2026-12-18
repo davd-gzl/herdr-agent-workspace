@@ -1,0 +1,198 @@
+import { findings, judgeCounts } from "./findings.mjs";
+// Reuse the existing local Paseo reader, without the daemon or GitHub lookup.
+import { pathToFileURL } from "node:url";
+import path from "node:path";
+import fs from "node:fs";
+const root = process.cwd();
+const {findRounds, summarise, readRoundFile} = await import(pathToFileURL(path.join(root,"tools/paseo-plugin/server/rounds.ts")));
+const [key, file] = process.argv.slice(2);
+const rows = findRounds([root]);
+const relative = row => path.relative(root, row.dir);
+if (key==="active-logs") {
+  // Some runners write only the round log. A running CLI emits a heartbeat
+  // every minute. Ignore old open stages if the runner stopped reporting.
+  const now=Date.now(), live=[];
+  for(const row of rows) {
+    if(now-row.updated>150000)break;
+    try {
+      const r=summarise(row,now);
+      if(r.status!=="running" || r.files.includes("report.md"))continue;
+      const name=r.target?r.target.repo+"#"+r.target.number:row.project+"/"+row.slug;
+      const jobs=r.stages.filter(s=>s.state==="running");
+      const kinds=[...new Set(jobs.map(s=>s.kind))];
+      const stat=fs.statSync(path.join(row.dir,"run-local.log"));
+      live.push({path:relative(row),name,title:r.title,stage:"Running",active:true,
+        time:row.updated/1000,logStart:stat.birthtimeMs||null,
+        phase:kinds.length===1?kinds[0]:r.phase,jobs,count:r.stages.length,
+        done:r.stages.filter(s=>["cached","done"].includes(s.state)).length,
+        failed:r.stages.filter(s=>s.state==="died").length,
+        detail:"Live runner log"});
+    } catch { /* A round can move during a refresh. */ }
+  }
+  console.log(JSON.stringify(live));
+} else if (key==="stats") {
+  const days=Number(file||0);
+  if(!Number.isInteger(days)||days<0)throw Error("Expected days");
+  const since=days?Date.now()-days*86400000:0;
+  const query=(process.argv[4]||"").toLowerCase().replace(/^#/,"").replaceAll("-"," ");
+  const list=[];
+  const now=Date.now();
+  for(const row of rows){
+    if(row.updated<since)continue;
+    const info=summarise(row,now);
+    const id=info.target?info.target.repo+"#"+info.target.number:row.project+"/"+row.slug;
+    if(![id,relative(row),info.title].join(" ").toLowerCase().replaceAll("-"," ").includes(query))continue;
+    const record=name=>{try{return JSON.parse(fs.readFileSync(path.join(row.dir,name),"utf8"));}catch{return null;}};
+    const result=record("result.json");
+    const items=findings(row.dir,record,info.stages,result).filter(x=>x.state!=="NOT IN FINAL");
+    const confirmed=items.filter(x=>x.state==="CONFIRMED").length;
+    const refuted=items.filter(x=>x.state==="REFUTED").length;
+    list.push({id,path:relative(row),project:row.project,slug:row.slug,round:row.round,updated:row.updated,title:info.title,
+      status:result?.stopped?"stopped":info.files.includes("report.md")?"report":info.status,
+      minutes:info.span,findings:items.length,confirmed,refuted});
+  }
+  const sum=k=>list.reduce((n,row)=>n+row[k],0);
+  console.log(JSON.stringify({list,rounds:list.length,targets:new Set(list.map(x=>x.id)).size,
+    minutes:sum("minutes"),findings:sum("findings"),confirmed:sum("confirmed"),refuted:sum("refuted"),
+    withFindings:list.filter(r=>r.findings).length}));
+} else if (!key||key==="history") {
+  console.log(JSON.stringify(rows.map(r=>({path:relative(r),project:r.project,slug:r.slug,round:r.round}))));
+} else {
+  const row = rows.find(r=>relative(r)===key);
+  if (!row) throw Error("This round has no local runner log yet");
+  if (file) console.log(JSON.stringify(readRoundFile([root],row.dir,file)));
+  else {
+    const r = summarise(row,Date.now());
+    function record(file) {
+      try { return JSON.parse(fs.readFileSync(path.join(row.dir,file),"utf8")); } catch { return null; }
+    }
+    const result=record("result.json");
+    const models=record("models.json")??{};
+    // A launch profile describes intent. Prefer measured calls, then runner events.
+    const charges=[...Object.values(models),record("plan.metrics.json"),record("draft.metrics.json")].filter(m=>m&&!m.cached);
+    const priced=charges.filter(m=>Number.isFinite(m.cost)&&m.cost>=0);
+    if(priced.length)r.recordedUSD={amount:priced.reduce((sum,m)=>sum+m.cost,0),priced:priced.length,total:charges.length};
+    // Expose only attributed activity and measured usage, never CLI sessions or prompts.
+    const events=new Map(), waves=new Map(), excluded=new Set();
+    let wave="finder";
+    const locations=new Map();
+    const log=fs.readFileSync(path.join(row.dir,"run-local.log"),"utf8");
+    for(const line of log.split("\n")){
+      if(/^\d\d:\d\d:\d\d reflect: \d+ candidates? from /.test(line))wave="reflect";
+      if(/^\d\d:\d\d:\d\d other bugs: \d+ /.test(line))wave="followup";
+      const context=line.match(/^\d\d:\d\d:\d\d (?:reflect: \d+ candidates? from |other bugs: \d+ ).*?: (.+)$/);
+      if(context)locations.set(wave,context[1].split(", "));
+      const skipped=line.match(/^\d\d:\d\d:\d\d reflect: (.+:\d+) not judged,/);
+      if(skipped)excluded.add(skipped[1]);
+      const ev=line.match(/^(\d\d:\d\d:\d\d) (start|running|done|cached|offline|died) (\S+)/);
+      if(!ev)continue;
+      const label=["died","offline"].includes(ev[2])?ev[3].replace(/:$/,""):ev[3];
+      if(!events.has(label))events.set(label,[]);
+      if(label.startsWith("judge:") && (ev[2]==="start" || ev[2]==="cached"))waves.set(label,wave);
+      events.get(label).push({at:ev[1],event:ev[2]});
+    }
+    function metrics(m) {
+      const out={};
+      for(const k of ["input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens"])
+        if(Number.isFinite(m.usage?.[k]))out[k]=m.usage[k];
+      if(Number.isFinite(m.cost))out.cost=m.cost;
+      if(Number.isFinite(m.elapsed_ms))out.elapsed_ms=m.elapsed_ms;
+      return out;
+    }
+    const packing=record("packing.json");
+    // A judge label identifies only the first basename. These are related
+    // candidates, not proof that the judge received any particular one.
+    r.candidateContext=[];
+    function addContext(items,source,origin){
+      if(!Array.isArray(items))return;
+      for(const c of items) {
+        if(typeof c?.file!=="string" || typeof c.summary!=="string" || !c.summary.trim())continue;
+        if(origin==="reflect" && excluded.has(c.file+":"+c.line))continue;
+        const item={file:c.file,line:Number.isInteger(c.line)?c.line:null,summary:c.summary,
+          finder:source,origin};
+        for(const [key,value] of Object.entries({check:c.verify_by||c.check,angle:c.angle,band:c.band,
+            scenario:c.failure_scenario,mechanism:c.mechanism,trigger:c.trigger,evidence:c.evidence,
+            quote:c.quote,proof:c.repro_path,checked:c.checked})){
+          if(typeof value==="string" && value.trim())item[key]=value;
+        }
+        r.candidateContext.push(item);
+      }
+    }
+    const candidatesDir=path.join(row.dir,"candidates");
+    if(fs.existsSync(candidatesDir)){
+      for(const file of fs.readdirSync(candidatesDir,{withFileTypes:true})){
+        if(!file.isFile() || !/^find-\d+\.json$/.test(file.name))continue;
+        const data=record("candidates/"+file.name);
+        addContext(data?.candidates,file.name.slice(0,-5),"finder");
+      }
+    }
+    const verdictDir=path.join(row.dir,"verdicts");
+    if(fs.existsSync(verdictDir)) {
+      for(const file of fs.readdirSync(verdictDir,{withFileTypes:true})){
+        if(!file.isFile() || !/^(?:reflect|(?:second-)?judge-.+|settle-.+)\.json$/.test(file.name))continue;
+        addContext(record("verdicts/"+file.name)?.other_bugs,file.name.slice(0,-5),
+          file.name==="reflect.json"?"reflect":"followup");
+      }
+    }
+    const logged = new Set();
+    for (const s of r.stages) {
+      let key=s.label;
+      for (let n=2; models[s.label+"#"+n];n++) key=s.label+"#"+n;
+      const m=models[key];
+      logged.add(key);
+      s.events=events.get(s.label)??[];
+      if(waves.has(s.label)){
+        s.wave=waves.get(s.label);
+        s.locations=locations.get(s.wave);
+      }
+      const finder=Array.isArray(packing?.finders) && packing.finders.find(f=>f?.label===s.label.split("@")[0]);
+      if(finder && Array.isArray(finder.files))s.files=finder.files.filter(f=>typeof f==="string");
+      if (m && s.state!=="running") {
+        Object.assign(s,metrics(m));
+        if(Number.isInteger(m.attempts))s.attempts=Math.max(m.attempts,s.attempts??1);
+        s.model=m.model || s.model;
+        s.harness=m.harness;
+        s.effort=m.effective_effort || m.effort || m.variant || s.effort;
+        if (m.cached) s.state="cached";
+      }
+    }
+    function measured(label,m,kind) {
+      return {...metrics(m),label,kind,name:label,model:m.model,harness:m.harness,effort:m.effective_effort||m.effort,
+        minutes:Number.isFinite(m.elapsed_ms)? Math.round(m.elapsed_ms/60000):null,
+        state:m.cached?"cached":m.code?"died":"done",attempts:m.attempts??1};
+    }
+    for(const [label,m] of Object.entries(models)) {
+      if (logged.has(label)||!m?.model) continue;
+      const kind=label.split(/[:@#]/)[0];
+      r.stages.push(measured(label,m,kind));
+    }
+    for (const kind of ["plan","draft"]) {
+      const m=record(kind+".metrics.json");
+      if (m?.model) {
+        const stage=measured(kind==="plan"?"Planning":"Drafting",m,kind);
+        if (kind==="plan") r.stages.unshift(stage); else r.stages.push(stage);
+      }
+    }
+    if (result?.stopped) r.status="stopped";
+    else if (result && r.files.includes("report.md") && r.status!=="failed") r.status="report";
+    if (r.status!=="running") {
+      for(const s of r.stages) if(s.state==="running") s.state="stopped";
+    }
+    r.totals = Object.fromEntries(["confirmed","plausible","refuted","unverified"].filter(k=>Number.isInteger(result?.[k])).map(k=>[k,result[k]]));
+    r.bounds=Array.isArray(result?.bounds)?result.bounds:[];
+    judgeCounts(r.stages,result?.group_sizes,log);
+    if(/^\d\d:\d\d:\d\d judge-progress /.test(r.last))r.last=null;
+    r.findings=findings(row.dir,record,r.stages,result);
+    if(r.findings.length) {
+      r.totals={};
+      for(const f of r.findings) {
+        const k=String(f.state).toLowerCase();
+        r.totals[k]=(r.totals[k]??0)+1;
+      }
+    }
+    // A single stage can outlive a coarse "phase Find" log entry.
+    const running=[...new Set(r.stages.filter(s=>s.state==="running").map(s=>s.kind))];
+    if(running.length===1)r.phase=running[0];
+    console.log(JSON.stringify(r));
+  }
+}

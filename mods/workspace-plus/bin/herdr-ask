@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -I
+from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path.home()/".local/share/agent-workspace")]
+try:
+    from publish import ask
+    sys.exit(ask(*sys.argv[1:]))
+except Exception:
+    sys.exit(1)

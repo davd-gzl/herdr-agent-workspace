@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""JSON for a local workflow dashboard. Usage: ws-reviews [run REVIEW_ARGS...|history|live|stats [days [search]]|ROUND_PATH [FILE]]"""
+from pathlib import Path
+import os,sys,json,subprocess,runpy
+root=Path(os.environ.get("WS_ROOT",Path.home()/"Projects/agent-workspace"))
+os.chdir(root)
+here=Path(__file__).resolve().parent
+argv=sys.argv[1:]
+reader=here/"round.mjs"
+def read(*args):
+    cmd=["/usr/bin/node","--permission",*[f"--allow-fs-read={p}" for p in (here/"findings.mjs",reader,root/"tools/paseo-plugin/server",root/"projects")],str(reader),*args]
+    return subprocess.check_output(cmd,text=True)
+def matching_setup(key):
+    # Accept only an exact current round with its own matching setup, never a nearby re-review.
+    import re
+    project=(root/"projects").resolve()
+    rd=(root/key).resolve()
+    if not rd.is_relative_to(project):return None
+    data=json.loads((rd/"launch.json").read_text())["args"]
+    if data["round_dir"]!=key:return None
+    base=Path(data["scratch"]).resolve().parent.parent
+    if not base.is_relative_to((root/".worktrees/scratch").resolve()):return None
+    setup=base/"setup.txt"
+    args=base/"round/args.json"
+    if setup.is_symlink() or args.is_symlink() or not args.resolve().is_relative_to(base):return None
+    current=json.loads(args.read_text())
+    if not all(data.get(k) and data[k]==current.get(k) for k in ("pr","round_dir","pr_head","scope","preset")):return None
+    if setup.stat().st_size>3000000:return None
+    rows=[]
+    meta=[]
+    table=None
+    for line in setup.read_text(errors="replace").splitlines():
+        if not line.startswith("|"):
+            if line.startswith(("Projected cost:","Projected round:","Focus width:","Review mode:")):meta.append(line)
+            table=None
+            continue
+        cols=[v.strip().replace(chr(92)+"|","|") for v in re.split(r"(?<!\\)\|",line.strip("|"))]
+        if cols and all(re.fullmatch("[: -]+",x) for x in cols):continue
+        if table is None or len(cols)!=len(table["columns"]):
+            table={"columns":cols,"rows":[]}
+            rows.append(table)
+        else:table["rows"].append(cols)
+    return {"tables":[t for t in rows if t["rows"]],"info":meta}
+
+if argv[:1]==["run"]:
+    # Run in this caller's environment with the normal workspace and gates.
+    # Never forward a command from the dashboard to a more privileged process.
+    sys.path.insert(0,str(here))
+    from review_options import prepare
+    try:
+        _,view=prepare(root,{},launch=True)
+        entry=view/"runner/review-start.sh"
+        os.execve(entry,[str(entry),*argv[1:]],dict(os.environ,WORKSPACE_ROOT=str(root)))
+    except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
+elif argv and argv[0] in ("config","save-defaults","preview"):
+    sys.path.insert(0,str(here))
+    from review_options import handle
+    try:print(json.dumps(handle(root,*argv)))
+    except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
+elif argv and argv[0]=="chat":
+    sys.path.insert(0,str(here))
+    from review_chat import lookup
+    try:print(json.dumps(lookup(root,*argv[1:])))
+    except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
+elif argv==["live"]:
+    api=runpy.run_path(str(here/"snapshot.py"))
+    rows=api["reviews"]()
+    for row in rows:
+        if row["active"] and row.get("path"):
+            try:
+                detail=json.loads(read(row["path"]))
+                row["phase"]=detail.get("phase")
+                row["jobs"]=[s for s in detail["stages"] if s["state"]=="running"]
+                row["failed"]=sum(s["state"] in ("died","stopped") for s in detail["stages"])
+                row["done"]=sum(s["state"] in ("done","cached") for s in detail["stages"])
+                row["count"]=len(detail["stages"])
+            except (OSError,ValueError,subprocess.CalledProcessError): pass
+    try:
+        logs=json.loads(read("active-logs"))
+    except (OSError,ValueError,subprocess.CalledProcessError):
+        logs=[]
+    by_path={r["path"]:r for r in logs}
+    for row in rows:
+        if row["active"]:
+            by_path.pop(row.get("path"),None)
+    rows=[r for r in rows if r.get("path") not in by_path]
+    rows.extend(by_path.values())
+    rows.sort(key=lambda r:(r["active"],r["time"]),reverse=True)
+    print(json.dumps(dict(reviews=rows,decisions=list(api["pending"]()))))
+elif argv==['--help']:print(__doc__)
+elif len(argv)==1 and argv[0].startswith("projects/"):
+    detail=json.loads(read(*argv))
+    try:detail["setup"]=matching_setup(argv[0])
+    except (KeyError,TypeError,OSError,ValueError):detail["setup"]=None
+    print(json.dumps(detail))
+else:print(read(*argv),end="")

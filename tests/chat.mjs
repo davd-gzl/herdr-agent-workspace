@@ -1,0 +1,34 @@
+import fs from "node:fs";
+import {fileURLToPath} from "node:url";
+import assert from "node:assert/strict";
+process.chdir(fileURLToPath(new URL("../mods/",import.meta.url)));
+const code=fs.readFileSync("chat/main.js","utf8");
+const diff=fs.readFileSync("chat/diff.js","utf8");
+assert.equal(diff,fs.readFileSync("chat-preview/diff.js","utf8"));
+const {diffLines,literal}=new Function(diff.replace(/^import .*;$/gm,"").replaceAll("export ","")+"\nreturn {diffLines,literal}")();
+const file={path:"sample",diff:"diff --git a/name b/name\nindex abc..def\n--- a/name\n+++ b/name\n@@ -8,2 +9,2 @@\n a\n-b\n+c\n@@ -90 +91 @@ title\n-d\n+e\n"};
+assert.deepEqual(diffLines(file).map(l=>l.number),[9,9,10,undefined,90,91]);
+file.diff="--- removed\n+++ added\n";
+assert.deepEqual(diffLines(file).map(l=>l.kind),["removed","added"]);
+file.diff="-a\r\n+b\r\n";
+assert.deepEqual(diffLines(file).map(l=>l.number),[null,null]);
+assert.equal(literal("<a>&"),"&lt;a&gt;&amp;");
+file.diff="";
+assert.equal(diffLines(file)[0].kind,"note");
+const fn=new Function("return ({"+code.slice(code.indexOf("  refreshOnStatus(cx,term) {"),code.indexOf("  render(cx) {",code.indexOf("  refreshOnStatus(cx,term) {")))+"})")();
+for(const agent of ["vibe","claude","codex"]){
+ let term={address:"example",pid:101,status:"working"},calls=0,visible=true;
+ const tasks=[];
+ const cx={timer:{after:(delay,cb)=>tasks.push([delay,()=>cb(cx)])},spawn:cb=>cb(cx)};
+ const chat={...fn,terminal:()=>term,chatVisible:()=>visible,activeTail:{ready:true},flushTail:()=>calls++};
+ if(agent==="vibe")chat.vibe={check:()=>calls++};
+ const render=()=>chat.refreshOnStatus(cx,term);
+ render();render();assert.equal(tasks.length,0);
+ term.status="done";render();render();assert.deepEqual(tasks.map(t=>t[0]),[1,180]);
+ tasks.shift()[1]();assert.equal(calls,1);
+ term.status="working";render();tasks.shift()[1]();assert.equal(calls,1);
+ term.status="idle";render();term.pid++;tasks.splice(0).forEach(t=>t[1]());assert.equal(calls,1);
+ render();chat.chatHidden=true;render();tasks.splice(0).forEach(t=>t[1]());assert.equal(calls,3);
+ term.status="blocked";render();visible=false;tasks.splice(0).forEach(t=>t[1]());assert.equal(calls,3);
+}
+console.log("Diff and status refresh checks passed");

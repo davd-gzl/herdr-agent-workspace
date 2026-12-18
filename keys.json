@@ -1,0 +1,16 @@
+{
+  "layout:agent-workspace-plus": {
+    "ctrl-alt-r": "workspace-plus.new",
+    "ctrl-alt-h": "workspace-plus.archive",
+    "ctrl-alt-w": "workspace-plus.latest",
+    "ctrl-alt-f": "workspace-plus.findings",
+    "ctrl-alt-b": "workspace-plus.bounds",
+    "ctrl-alt-t": "workspace-plus.timeline",
+    "ctrl-alt-j": "workspace-plus.read",
+    "ctrl-alt-p": "workspace-plus.masters",
+    "ctrl-alt-s": "workspace-plus.panes",
+    "ctrl-alt-d": "workspace-plus.budget",
+    "ctrl-alt-c": "workspace-plus.chat",
+    "ctrl-alt-m": "workspace-plus.custom"
+  }
+}

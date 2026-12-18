@@ -1,0 +1,13 @@
+#!/usr/bin/python3 -I
+"""Run one noninteractive task with the agent's native per-run USD setting."""
+import argparse, decimal, os, re
+p=argparse.ArgumentParser(description=__doc__,epilog='Example: ws-budget claude 2.50 "Summarize the local changes". Uses provider-reported cost, not a billing guarantee.')
+p.add_argument('agent',choices=['claude','vibe'])
+p.add_argument('usd')
+p.add_argument('prompt')
+a=p.parse_args()
+if not re.fullmatch(r'[0-9]{1,9}(?:\.[0-9]{1,6})?',a.usd) or decimal.Decimal(a.usd)<=0:
+    p.error("Enter a positive dollar amount, e.g. 1.50")
+if not a.prompt.strip(): p.error("A task is required")
+args=['claude','--print','--max-budget-usd',a.usd,'--',a.prompt] if a.agent=='claude' else ['vibe','--max-price',a.usd,'--prompt='+a.prompt]
+os.execvp(a.agent,args)

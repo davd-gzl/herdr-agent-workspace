@@ -1,0 +1,254 @@
+import {dayMonth} from "./dates.js";
+import {ReviewPanel} from "./review-panel.js";
+import {openProgress,pendingReviews,phase} from "./progress.js";
+import {Start} from "./start.js";
+import {Chat} from "./chat.js";
+import {followTab, mode, toggle, header} from "./split.js";
+import {Permissions,openPermissions} from "./permissions.js";
+import { Dialog, show } from "./dialog.js";
+import { View, div, svg } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { agents, checking, exec, focused, panes, openOverlay, home, layout, nextCommand, props, run, settings, setShared, shared, spaces, theme } from "herdr";
+
+const icon = (name, size=14) => svg("mods/workspace-chrome/" + name + ".svg").size(size).flex_none();
+const shortcut={"new": "Ctrl Alt R", "archive": "Ctrl Alt H", "latest": "Ctrl Alt W", "findings": "Ctrl Alt F", "bounds": "Ctrl Alt B", "timeline": "Ctrl Alt T", "read": "Ctrl Alt J", "masters": "Ctrl Alt P", "panes": "Ctrl Alt S", "budget": "Ctrl Alt D", "chat": "Ctrl Alt C", "custom": "Ctrl Alt M"};
+const folded = key => shared("desk.fold." + key) === true;
+function node(id, root=layout()) {
+  if (!root) return;
+  if (root.id === id) return root;
+  for (const c of root.children ?? []) {
+    const hit = node(id, c);
+    if (hit) return hit;
+  }
+}
+// A review in another tab should not add controls to unrelated work.
+function chatRound() {
+  const tab=spaces().find(s=>s.active)?.tabs.find(t=>t.active);
+  if(!tab)return null;
+  const visible=panes().filter(p=>p.tab===tab.id);
+  const terminal=(visible.find(p=>p.focused)??(visible.length===1?visible[0]:null))?.terminal;
+  const topic=terminal && shared("workspace.info."+terminal)?.topic;
+  const req=shared("workspace.reviewPanel");
+  const ref=[topic,tab.name].map(t=>/^(?:Review|Plan) · ([\w-]+\/[\w.-]+#\d+)$/.exec(t??"")?.[1]).find(Boolean)
+    || (terminal && req?.terminal===terminal && req.refs?.length===1?req.refs[0]:null);
+  if(!ref)return null;
+  const matches=(shared("workspace.activeReviews")??[]).filter(r=>r.name.toLowerCase()===ref.toLowerCase());
+  return matches.length===1?matches[0].path:null;
+}
+function action(key) {
+  const section={bounds:"Bounds",timeline:"Workflow",read:"Read"}[key];
+  const selected=!node("review-progress")?.hidden && shared("workspace.reviewPanel")?.path;
+  const current=selected||chatRound()||shared("workspace.liveRound");
+  if(section)return show("detail",current||undefined,section);
+  if(key==="chat") return toggle();
+  if(key==="panes" && focused()?.pane)return openOverlay({mod:"menu",kind:"popup",width:230,props:{tab:"pane",target:{pane:focused().pane,terminal:focused().terminal}}});
+  if(key==="custom")return openOverlay({mod:"workspace-plus",kind:"dialog",width:0.9,height:0.9,props:{screen:"new",custom:true}});
+  if (key==="findings") return show("detail",current||null,"Findings");
+  if (key==="latest") {
+    if (!node("review-progress")?.hidden) return run("layout.hide",{id:"review-progress"});
+    return openProgress(current?{path:current}:undefined);
+  }
+  if(key==="masters")return openPermissions();
+  if (["new","archive","budget"].includes(key)) return show(key);
+  if (key === "terminal") {
+    const space = spaces().find(s => s.active);
+    const tab = space?.tabs.find(t => t.name === "Terminal" && t.named);
+    if (tab) run("tab.select", {id:tab.id});
+    else if (space) run("tab.new", {name:"Terminal", folder:space.folder});
+  } else if (key === "changes" || key === "files") {
+    const dock = node("panel");
+    if (!dock.hidden && node("panel-body").active === key) run("layout.hide", {id:dock.id});
+    else {
+      run("layout.select", {stack:"panel-body", child:key});
+      run("layout.show", {id:dock.id});
+    }
+  } else if (key === "reviews" || key === "needs") {
+    if (node("sidebar").hidden) run("layout.show", {id:"sidebar"});
+    setShared("desk.fold." + key, !folded(key));
+  }
+}
+
+export default class Desk extends View {
+  init(_props, cx) {
+    if (props()?.reviewPanel) {this.reviewPanel=new ReviewPanel(cx,node);return;}
+    if (props()?.start) {this.start=new Start(cx);return;}
+    if (props()?.head) {this.header=props();return;}
+    if (props()?.chat) {this.chat=new Chat(cx);return;}
+    if (props()?.inbox) {this.inbox=new Permissions(cx,props());return;}
+    if (props()?.screen) {this.dialog=new Dialog(props(),cx);return;}
+    this.bar = props()?.bar;
+    this.data = {reviews:[],decisions:[]};
+    this.message = "Reading workspace…";
+    if (checking()) return;
+    if (this.bar) {
+      cx.timer.every(350,cx=>followTab(this,cx));
+      cx.spawn(async cx => {
+        for (;;) {
+          action(await nextCommand());
+          cx.notify();
+        }
+      });
+    } else {
+      this.permissions=new Permissions(cx);
+      this.refresh(cx);
+      cx.timer.every(1000, cx => {
+        if (shared("workspace.pendingReviews")?.length || this.data.reviews.some(r=>r.active) ||
+            Date.now()-(this.lastRefresh??0)>=4000) this.refresh(cx);
+      });
+    }
+  }
+
+  refresh(cx) {
+    if (this.busy) return;
+    this.lastRefresh=Date.now();
+    this.busy = true;
+    cx.spawn(async cx => {
+      try {
+        const r = await exec(home()+"/.local/bin/ws-reviews", ["live"],
+          {cwd:home()+"/Projects/agent-workspace",timeout:6000});
+        if (r.code !== 0) throw Error();
+        this.data = JSON.parse(r.stdout);
+        this.waiting=pendingReviews(this.data.reviews);
+        const live=this.data.reviews.filter(r=>r.active && r.path);
+        const refs=live.map(({name,path})=>({name,path}));
+        if(JSON.stringify(refs)!==JSON.stringify(shared("workspace.activeReviews")??[]))
+          setShared("workspace.activeReviews",refs);
+        const active=live.length===1?live[0].path:null;
+        if(shared("workspace.liveRound")!==active)setShared("workspace.liveRound",active);
+        this.message = "";
+      } catch {
+        this.waiting=[];
+        if(shared("workspace.activeReviews")?.length)setShared("workspace.activeReviews",[]);
+        if(shared("workspace.liveRound"))setShared("workspace.liveRound",null);
+        this.message = "Workspace data unavailable";
+        this.data = {reviews:[],decisions:[]};
+      } finally {
+        this.busy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toolbar(t) {
+    const width=this.barWidth??1000;
+    const reviewTools=!!node("review-progress")?.hidden && !!chatRound();
+    const tool=(key,glyph,name)=>{
+      const label=width>=840 || (width>=400 && key==="new");
+      return h_flex().id("tool-"+key).h(28).px(width<400?5:8).gap(8).rounded(7).items_center().cursor_pointer().flex_none()
+        .text_color(t.muted).accessibility_label(name).tooltip(shortcut[key]?name+"    "+shortcut[key]:name)
+        .hover(s=>s.bg(t.hover).text_color(t.foreground)).on_click(()=>action(key))
+        .child(icon(glyph,15))
+        .when(label,e=>e.child(div().child(name)));
+    };
+    return h_flex().id("workspace-tools").size_full().items_center().px(8).gap(3).border_t(1).border_color(t.border).text_size(12.5)
+      .on_size_change(({width},cx)=>{const amount=width/settings().zoom;if(amount!==this.barWidth){this.barWidth=amount;cx.notify();}})
+      .child(tool("chat","monitor",mode()==="chat"?"Show CLI":"Show chat"))
+      .child(tool("terminal","terminal","Terminal"))
+      .child(div().flex_1())
+      .child(tool("new","square-pen","New review"))
+      .child(tool("archive","clock","History & stats"))
+      .when(reviewTools,e=>e.child(tool("latest","layers","Workflow"))
+        .child(tool("findings","git-compare","Findings")));
+  }
+
+  section(t, key, title, count, rows) {
+    const closed = folded(key);
+    return v_flex().min_h(0).when(!closed,e=>e.flex_1()).when(closed,e=>e.flex_none())
+      .child(h_flex().id(key).h(32).flex_none().gap(6).items_center().px(7).rounded(6).cursor_pointer()
+        .hover(s=>s.bg(t.hover)).on_click(()=>action(key))
+        .child(icon(closed ? "chevron-right" : "chevron-down",12))
+        .child(div().font_semibold().child(title))
+        .child(div().flex_1()).child(div().text_size(11).text_color(t.muted).child(count)))
+      .when(!closed,e=>e.child(v_flex().id(key+"-rows").min_h(0).flex_1().overflow_y_scrollbar().mode("hover").children(rows)));
+  }
+
+  row(t, id, color, label, tail, hint, click) {
+    return h_flex().id(id).h(28).flex_none().items_center().gap(7).px(8).rounded(6)
+      .hover(s=>s.bg(t.hover)).cursor_pointer().on_click(click).tooltip(hint)
+      .child(div().size(6).rounded_full().bg(color).flex_none())
+      .child(div().min_w(0).flex_1().truncate().child(label))
+      .child(div().max_w(122).truncate().text_size(11).text_color(color).flex_none().child(tail));
+  }
+
+  reviewRows(t,reviews,waiting,note) {
+    const list = [];
+    for(const r of waiting) {
+      list.push(this.row(t,"pending-"+r.id,r.status==="Needs input"?t.blocked:t.muted,
+        r.ref || r.name,r.status,r.name,()=>run("tab.select",{id:r.id})));
+    }
+    for(const [i,r] of reviews.entries()) {
+      if(!r.active && (i===0 ? waiting.length : reviews[i-1].active)) list.push(note("Recent rounds"));
+      const id="review-"+i, jobs=r.jobs??[];
+      const label=r.name.split("/").pop().replace("#","  #");
+      const status=phase(r);
+      const color=r.stage==="Stopped"||r.failed?t.blocked:r.active?t.accent:t.muted;
+      const open=()=>r.active ? openProgress({refs:[r.name],path:r.path}) :
+        r.path ? show("detail",r.path,"Plan") : show("archive");
+      const hint=r.name+" · "+(r.title||status);
+      if(r.active && !r.path) {
+        list.push(h_flex().id(id).h(28).gap(7).px(8).items_center().flex_none().tooltip(hint)
+          .cursor_pointer().hover(s=>s.bg(t.hover)).on_click(open)
+          .child(div().size(6).rounded_full().bg(color))
+          .child(div().min_w(0).flex_1().truncate().child(label))
+          .child(div().text_size(11).text_color(color).child(status)));
+      } else list.push(this.row(t,id,color,label,status,hint,open));
+      if(!r.active || !node("review-progress")?.hidden) continue;
+      const counts=[r.done+" done",jobs.length+" running",r.failed?r.failed+" stopped":""].filter(Boolean);
+      list.push(note(r.count ? counts.join(" · ") : r.detail));
+      for(const [j,job] of jobs.entries()) {
+        const title=job.kind===job.name?job.kind:job.kind+" · "+job.name;
+        list.push(v_flex().id(id+"-"+j).gap(2).flex_none().ml(10).pl(10).py(4).border_l(2).border_color(t.accent)
+          .cursor_pointer().hover(s=>s.bg(t.hover)).on_click(open)
+          .child(div().truncate().child(title).tooltip(job.label))
+          .child(div().truncate().text_size(11).text_color(t.muted)
+            .child([job.model,job.effort,job.minutes==null?"":job.minutes?job.minutes+"m":"<1m"].filter(Boolean).join(" · "))));
+      }
+    }
+    if (!list.length) list.push(note(this.message || "No recent rounds"));
+    return list;
+  }
+
+  render(cx) {
+    const t = theme();
+    if (this.reviewPanel) return this.reviewPanel.render(t);
+    if (this.start) return this.start.render(t);
+    if (this.header) return header(this.header,t,this);
+    if (this.chat) return this.chat.render();
+    if (this.inbox) return this.inbox.full(t);
+    if (this.dialog) return this.dialog.render();
+    if (this.bar) return this.toolbar(t);
+    const {reviews,decisions} = this.data;
+    const live = reviews.filter(r=>r.active).length;
+    const note = text => div().px(8).py(5).text_size(11.5).text_color(t.muted).flex_none().child(text);
+    const list = this.reviewRows(t,reviews,this.waiting??[],note);
+    const needs = [];
+    if (!decisions.length) needs.push(note("Nothing waiting"));
+    if (this.message) needs.push(note(this.message));
+    const groups = new Map();
+    for (const d of decisions) {
+      if (!groups.has(d.change)) groups.set(d.change, []);
+      groups.get(d.change).push(d);
+    }
+    for (const [name, items] of groups) {
+      const open = name === this.group;
+      needs.push(this.row(t,"group-"+name,open?t.accent:t.muted,name,String(items.length),
+        open?"Fold decisions":"Show decisions",(_,cx)=>{
+          this.group=open?null:name;
+          this.decision=null;
+          cx.notify();
+        }));
+      if (!open) continue;
+      for (const d of items) {
+        needs.push(this.row(t,d.id,t.accent,d.call,d.id,d.call,(_,cx)=>{
+          this.decision=this.decision===d.id?null:d.id;cx.notify();
+        }));
+        if (this.decision===d.id) needs.push(note(dayMonth(d.date)+" · "+d.call),note(d.pick));
+      }
+    }
+    if(node("sidebar")?.size?.px<160)return div();
+    return v_flex().size_full().px(8).py(4).gap(4).text_size(12).text_color(t.foreground)
+      .child(this.permissions?.render(t) ?? div())
+      .child(this.section(t,"reviews","Reviews",live+" live"+(this.waiting?.length?" · "+this.waiting.length+" waiting":""),list))
+      .child(this.section(t,"needs","Needs you",decisions.length+" decisions",needs));
+  }
+}

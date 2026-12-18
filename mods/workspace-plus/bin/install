@@ -1,0 +1,25 @@
+#!/usr/bin/python3 -I
+"""Link the two Herdr commands, retaining the previous links for rollback."""
+from pathlib import Path
+
+source = Path(__file__).resolve().parent
+dest = Path.home()/".local/bin"
+old = Path.home()/".local/share/agent-workspace"
+changes = []
+for name, target in [("herdr-ask", "approvals.py"), ("ws-session", "session.py")]:
+    path = dest/name
+    if path.resolve() == source/name:
+        continue
+    backup = dest/(name+".before-async")
+    if path.is_symlink():
+        if path.resolve() != old/target or backup.exists() or backup.is_symlink():
+            raise SystemExit(f"Check existing link or backup for {path}")
+    elif path.exists():
+        raise SystemExit(f"Unexpected file at {path}")
+    changes.append((path, backup))
+
+for path, backup in changes:
+    if path.is_symlink():
+        path.rename(backup)
+    path.symlink_to(source/path.name)
+    print(f"{path} -> {path.resolve()}")

@@ -1,0 +1,86 @@
+#!/usr/bin/python3 -I
+"""Local Whisper. 'partial ID' reads the current draft without starting a model."""
+import os,sys,subprocess,signal,re,wave,time,tempfile,fcntl,threading
+from pathlib import Path
+base=Path(__file__).resolve().parent/'voice'
+runtime=Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')/'ws-dictate'
+if len(sys.argv)!=3:sys.exit('ws-dictate record|partial|stop ID  or  ws-dictate file WAV')
+op,key=sys.argv[1:]
+if op!='file':
+    if not re.fullmatch('[A-Za-z0-9_-]{1,70}',key):sys.exit('Invalid recording id')
+    runtime.mkdir(mode=0o700,exist_ok=True)
+    draft=runtime/(key+'.txt')
+    stop=runtime/(key+'.stop')
+    if op=='partial':
+        try:print(draft.read_text())
+        except FileNotFoundError:pass
+        sys.exit()
+    if op=='stop':
+        stop.touch(mode=0o600);sys.exit()
+    if op!='record':sys.exit('Unknown command')
+if not (base/'ggml-base.bin').is_file():sys.exit('Local speech model not installed')
+if not os.path.samefile(sys.prefix,base/'env'):
+    os.execv(base/'env/bin/python',[str(base/'env/bin/python'),'-I',__file__,op,key])
+import numpy as np
+from pywhispercpp.model import Model
+model=None
+def transcribe(raw):
+    global model
+    samples=np.frombuffer(raw[:len(raw)//2*2],dtype=np.int16).astype(np.float32)/32768
+    if len(samples)<4000 or np.max(np.abs(samples))<0.005:return ''
+    if model is None:
+        model=Model(str(base/'ggml-base.bin'),language='auto',n_threads=6,print_progress=False,print_realtime=False,no_context=True)
+    return ' '.join(s.text.strip() for s in model.transcribe(samples)).strip()
+
+def stream(folder):
+    path=Path(folder)/'audio.raw'
+    with path.open('wb') as out:
+        p=subprocess.Popen(['pw-record','--raw','--rate','16000','--channels','1','--format','s16','-'],stdout=out,stderr=subprocess.DEVNULL)
+    done=threading.Event()
+    def watch():
+        deadline=time.monotonic()+90
+        while p.poll() is None and not done.is_set() and not stop.exists() and time.monotonic()<deadline:time.sleep(.06)
+        if p.poll() is None:
+            p.send_signal(signal.SIGINT)
+            try:p.wait(timeout=3)
+            except subprocess.TimeoutExpired:p.kill();p.wait()
+        done.set()
+    guard=threading.Thread(target=watch)
+    guard.start()
+    try:
+        last=0
+        offset=0
+        prefix=''
+        while not done.wait(.12):
+            size=path.stat().st_size
+            if size-last<32000:continue
+            raw=path.read_bytes()
+            last=len(raw)
+            text=transcribe(raw[offset:])
+            if not text:continue
+            partial=(prefix+' '+text).strip()
+            tmp=Path(folder)/'draft'
+            tmp.write_text(partial)
+            tmp.replace(draft)
+            if last-offset>=320000:
+                prefix=partial
+                offset=last-last%2
+    finally:
+        done.set()
+        guard.join()
+    return transcribe(path.read_bytes())
+
+if op=='file':
+    with wave.open(key,'rb') as f:
+        if (f.getframerate(),f.getnchannels(),f.getsampwidth())!=(16000,1,2):sys.exit('Expected 16 kHz mono s16 WAV')
+        text=transcribe(f.readframes(f.getnframes()))
+else:
+    with (runtime/'mic.lock').open('a') as lock,tempfile.TemporaryDirectory(dir=runtime) as d:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:sys.exit('Microphone already in use')
+        try:text=stream(d)
+        finally:
+            draft.unlink(missing_ok=True)
+            stop.unlink(missing_ok=True)
+if not text:sys.exit('No speech detected')
+print(text)
