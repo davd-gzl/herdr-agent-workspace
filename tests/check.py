@@ -1,5 +1,10 @@
 """Offline smoke tests. No model calls or repository operations."""
+import fcntl
 import json
+import os
+import pty
+import select
+import termios
 from pathlib import Path
 import re
 import shutil
@@ -15,6 +20,8 @@ sys.dont_write_bytecode = True
 sys.path[:0] = [str(mods / "workspace-plus/bin"), str(root / "adapters")]
 import approvals
 import publish
+import launch
+import snapshot
 
 
 def check_layout():
@@ -30,6 +37,9 @@ def check_layout():
         if name:
             assert name not in ids, name
             ids.add(name)
+        if name == "sheet":
+            assert node["type"]=="row"
+            assert [c["id"] for c in node["children"]]==["conversation-view","panel"]
         if name == "review-split":
             assert node["type"] == "row"
             assert [c["id"] for c in node["children"]] == ["sheet", "review-progress"]
@@ -78,6 +88,253 @@ def check_missing_broker():
             assert result.stderr.strip() == "Install agent-os with asynchronous session support (ws-status)", result.stderr
 
 
+def check_resize():
+    # A detached command has the terminal descriptors but no foreground group.
+    # Simulate managed launch without a broker, credential or provider.
+    probe = """
+import os, signal
+def resized(*_):
+    width = os.get_terminal_size(1).columns
+    print(width, flush=True)
+    if width == 108:
+        raise SystemExit(0)
+signal.signal(signal.SIGWINCH, resized)
+print('ready', flush=True)
+signal.alarm(5)
+while True:
+    signal.pause()
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / ".claude").mkdir()
+        master, slave = pty.openpty()
+        try:
+            termios.tcsetwinsize(master, (30, 120))
+            argv = ["/bin/bash", "-c", launch.bootstrap, "session", "claude", "", "",
+                    sys.executable, "-IB", "-c", probe]
+            with subprocess.Popen(argv, env={"HOME": tmp, "WS_LOGS": tmp, "PATH": "/usr/bin:/bin"},
+                                  start_new_session=True, stdin=slave, stdout=slave) as child:
+                def expect(value):
+                    assert select.select([master], [], [], 2)[0], f"Missing terminal update {value}"
+                    assert os.read(master, 128).strip() == value
+                expect(b"ready")
+                for width in (71, 108):
+                    termios.tcsetwinsize(master, (30, width))
+                    expect(str(width).encode())
+                assert child.wait(timeout=5) == 0
+        finally:
+            os.close(slave)
+            os.close(master)
+
+
+def check_profiles():
+    from unittest.mock import patch
+    import review_options as options
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME":tmp}):
+        data={"tasks":{"orchestrator":{"try":["example"]}},"review_profiles":{"standard":{}}}
+        catalog=(data,{"example":{"lead":True}},None,None)
+        ws=Path(tmp)/"project"
+        prefs={"scope":"full","estimate":"10"}
+        with patch.object(options,"catalog",return_value=catalog):
+            def create(name,values):
+                options.handle(ws,"save-profile",json.dumps({"name":name,"options":values}))
+            create("Full check",prefs)
+            for name,values in (("full CHECK",{}),("Standard",{}),("../example",{}),
+                                ("head",{"head":"a"*40}),("dir",{"output":"out"}),("bad",{"width":"invalid"})):
+                try:create(name,values)
+                except ValueError:pass
+                else:raise AssertionError(name)
+            assert options.handle(ws,"profile","Full check")==prefs
+            assert options.defaults(ws)=={} and not options.saved_profiles(ws.parent)
+            assert options.saved_profiles(ws)=={"Full check":prefs}
+
+
+def check_background_jobs():
+    from unittest.mock import patch
+    import review_options as api
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{"XDG_STATE_HOME":tmp}):
+        workspace=Path(tmp)/"workspace"
+        workspace.mkdir()
+        view=Path(tmp)/"profile"
+        scripts=view/"runner"
+        scripts.mkdir(parents=True)
+        runner=scripts/"review-start.sh"
+        target="example/repo#41"
+        fixture={"target":target,"scope":"lean","width":"wide","head":"a"*40,"cost":6}
+        runner.write_text("""#!/bin/sh
+test "$WORKSPACE_ROOT" = "$PWD" && test -d "$PWD" && test -f "$PWD/workspace.flag" || exit 2
+printf '%s\\n' "$@" > flags
+while [ ! -e released ]; do sleep 0.03; done
+case "$*" in
+ *prefill*) echo ':: prefill """+json.dumps(fixture)+"""';;
+ *--expect-head*) echo ":: workers projects/example/reviews/41-change/1-aaaaaaaaa";;
+ *) echo "review-start: above limit"; exit 4;;
+esac
+""")
+        (workspace/"workspace.flag").touch()
+        runner.chmod(0o700)
+        def wait_for(state):
+            end=time.monotonic()+4
+            while time.monotonic()<end:
+                rows=api.jobs(workspace)
+                if len(rows)==1 and rows[0]["state"]==state:return rows[0]
+                time.sleep(.03)
+            raise AssertionError(rows)
+        with patch.object(api,"supports_prefill",return_value=True),patch.object(api,"prepare",return_value=([],view)) as prepare:
+            api.enqueue(workspace,"prefill",target,'{"estimate":"10"}')
+            wait_for("planning")
+            for mode,ref in [("review",target),("review",target+" --past-ceiling"),("post",target)]:
+                try:api.enqueue(workspace,mode,ref,"{}")
+                except ValueError:pass
+                else:raise AssertionError((mode,ref))
+            (workspace/"released").touch()
+            job=wait_for("ready")
+            assert job["plan"]==fixture
+            assert (workspace/"flags").read_text().splitlines()==["--ceiling","10","prefill",target]
+            prepare.return_value=(["--expect-head",fixture["head"],"full"],view)
+            api.enqueue(workspace,"review",target,'{"scope":"full"}')
+            wait_for("finished")
+            assert (workspace/"flags").read_text().splitlines()==["--ceiling","50","--expect-head",fixture["head"],"full",target]
+            prepare.return_value=([],view)
+            api.enqueue(workspace,"review",target,"{}")
+            assert wait_for("decision")["reason"]=="budget"
+            path=next(api.location(workspace,"state").glob("jobs/*/job.json"))
+            api.write(path,{**job,"state":"planning"})
+            assert api.jobs(workspace)[0]["state"]=="failed"
+
+
+def check_reviews():
+    # Two independent sessions can review the same target before a log exists.
+    with tempfile.TemporaryDirectory() as tmp:
+        first, second = (Path(tmp)/name for name in ("first","second"))
+        def start(tree):
+            folder = tree/".worktrees/scratch/example-project-12/profiles/small/head"
+            folder.mkdir(parents=True)
+            rd = tree/"projects/example/reviews/12-change/1-aaaaaaa"
+            rd.mkdir(parents=True)
+            lock = (folder/".review.lock").open("w")
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            (folder/"description.md").write_text("# fix(core): handle missing values\n\nDetails")
+            (folder/"judge-args.json").write_text(json.dumps(dict(repo="example/project",round_dir=str(rd))))
+            return lock,folder,rd
+        a,folder,rd = start(first)
+        b,_,_ = start(second)
+        with a,b:
+            rows = snapshot.latest(snapshot.reviews(first)+snapshot.reviews(second))
+            assert len(rows)==2 and rows[0]["run"]!=rows[1]["run"]
+            assert all(r["active"] and r["stage"]=="Design judge" and "path" not in r for r in rows)
+            assert all(r["title"]=="fix(core): handle missing values" for r in rows)
+            key = snapshot.reviews(first)[0]["run"]
+            route="early/"+key
+            assert not snapshot.reviews(second,key)
+            assert "roundKey" not in snapshot.reviews(first)[0]
+            (rd/"plan.md").write_text("Example plan")
+            (rd/"design-comment.md").symlink_to(rd/"plan.md")
+            def request(arg):
+                return subprocess.run([root/"adapters/ws-reviews",arg],text=True,capture_output=True,
+                                      env=dict(os.environ,WS_ROOT=str(first)))
+            assert request("early/missing").returncode
+            assert any(r.get("run")==key for r in json.loads(request("runs").stdout))
+            assert json.loads(request(route).stdout)["documents"]=={"plan.md":"Example plan"}
+            (folder/"round").mkdir()
+            (folder/"round/args.json").write_text(json.dumps(dict(pr="example/project#12",
+                round_dir=str(rd.relative_to(first)))))
+            (rd/"run-local.log").write_text("11:25:00 start find:example on example\n")
+            row = snapshot.reviews(first)[0]
+            assert row["run"]==key and row["path"]==str(rd.relative_to(first))
+            assert json.loads(request(route).stdout)=={"next":row["path"]}
+        assert not snapshot.reviews(first)[0]["active"]
+        assert not snapshot.reviews(second)
+        other=second/"projects/example/reviews/12-change/1-aaaaaaa"
+        (other/"design.metrics.json").write_text("{}")
+        assert snapshot.reviews(second)[0]["stage"]=="Design judge ended"
+        (other/"plan.md").write_text("**Design: doubtful. The round is on hold until you decide.**")
+        assert snapshot.reviews(second)[0]["stage"]=="Needs decision"
+        # An archived plan can move independently of its linked checkout.
+        from unittest.mock import patch
+        saved = Path(tmp)/"main"/other.relative_to(second)
+        saved.parent.mkdir(parents=True)
+        other.rename(saved)
+        record=second/".worktrees/scratch/example-project-12/profiles/small/head/judge-args.json"
+        record.write_text(json.dumps(dict(repo="example/project",round_dir=str(other),sha="a"*40)))
+        profile=saved/"review-profile.json"
+        with patch.object(snapshot,"root",Path(tmp)/"main"):
+            profile.write_text(json.dumps({"head":"a"*39+"b"}))
+            assert not snapshot.reviews(second)
+            profile.write_text(json.dumps({"head":"a"*40}))
+            item,=snapshot.reviews(second)
+            assert item["moved"] and item["stage"]=="Needs decision" and not item["active"]
+
+
+def check_review_source():
+    from contextlib import chdir, redirect_stdout
+    from io import StringIO
+    import runpy
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+        tree = Path.cwd()
+        key = "projects/example/reviews/12-change/1-aaaaaaa"
+        folder = tree / ".worktrees/scratch/example"
+        head = folder / "head"
+        (head/".git").mkdir(parents=True)
+        (head/"a file.py").write_text("first\nsecond")
+        (head/"alias").symlink_to(head/"a file.py")
+        (tree/key).mkdir(parents=True)
+        args = dict(round_dir=key, scratch=str(folder/"round/job"), pr_head="a"*40)
+        (tree/key/"launch.json").write_text(json.dumps(dict(args=args)))
+        def request(file, line, revision=b"a"*40, blob=b"original"):
+            def git(cmd, **kw):
+                if cmd[3]=="worktree":return b""
+                assert cmd[:3]==["git","-C",str(head)]
+                if cmd[3:]==["rev-parse","HEAD"]:return revision
+                if cmd[3:]==["rev-parse","--verify",args["pr_head"]+":"+file]:return b"original"
+                assert cmd[3:]==["hash-object","--no-filters","--",file]
+                return blob
+            output=StringIO()
+            with patch.dict(os.environ,WS_ROOT=str(tree)), patch.object(sys,"path",sys.path.copy()), \
+                 patch.object(sys,"argv",["ws-reviews","source",key,file,str(line)]), \
+                 patch.object(subprocess,"check_output",git), redirect_stdout(output):
+                runpy.run_path(str(root/"adapters/ws-reviews"))
+            return json.loads(output.getvalue())
+        assert request("a file.py",2)==dict(path=str(head/"a file.py"),line=2,revision=args["pr_head"])
+        for params in [("alias",1),("../head/a file.py",1),("a file.py",0),("a file.py",3),
+                       ("a file.py",1,b"b"*40),("a file.py",1,b"a"*40,b"changed")]:
+            try:request(*params)
+            except SystemExit as error:assert error.code
+            else:raise AssertionError(params)
+
+
+
+def check_recovery():
+    from unittest.mock import patch
+    import recovery
+    sid = "11111111-1111-4111-8111-111111111111"
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HC_TERMINAL_ID="t1"), \
+            patch.object(launch, "history", Path(tmp)), patch.object(approvals, "sessions", return_value=[]), \
+            patch.object(launch, "launch") as start:
+        for agent, tail, argv in [
+            ("claude", f"projects/test/{sid}.jsonl", ["claude", "--resume", sid]),
+            ("codex", f"codex/sessions/2026/12/19/rollout-{sid}.jsonl", ["codex", "--no-daemon", "resume", sid]),
+            ("vibe", f"logs/session/unified/{sid}", ["vibe", "--resume", sid]),
+        ]:
+            relative = f"{agent}-one/{tail}"
+            source = Path(tmp)/relative
+            record = source/"CURRENT" if agent == "vibe" else source
+            record.parent.mkdir(parents=True)
+            record.write_text("original")
+            recovery.restore("t1", agent, sid, relative, tmp, "-")
+            start.assert_called_once_with("t1", agent, argv, Path(tmp), review_root=None,
+                                          source=(source, Path(tail)))
+            recovery.copy_chat(start.call_args.kwargs["source"], Path(tmp)/"new")
+            assert (Path(tmp)/"new"/record.relative_to(Path(tmp)/(agent+"-one"))).read_text() == "original"
+            start.reset_mock()
+            for addr, key in [("t2", sid), ("t1", "2"+sid[1:])]:
+                try:
+                    recovery.restore(addr, agent, key, relative, tmp, "-")
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("Mismatched terminal or session accepted")
+            start.assert_not_called()
 def check_inbox():
     # Redirect both implementations before making a single request.
     with tempfile.TemporaryDirectory() as tmp:
@@ -109,6 +366,12 @@ def check_inbox():
 if __name__ == "__main__":
     check_layout()
     check_missing_broker()
+    check_profiles()
+    check_background_jobs()
+    check_reviews()
+    check_review_source()
+    check_resize()
+    check_recovery()
     check_inbox()
     print("Layout, shortcuts and isolated approval checks passed")
     if shutil.which("herdr-app"):

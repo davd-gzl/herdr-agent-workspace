@@ -3,21 +3,24 @@ import {ReviewEditor} from "./editor.js";
 import {standalone} from "./start.js";
 import {dayMonth} from "./dates.js";
 import {mic} from "./voice.js";
-import {settings} from "herdr";
+import {settings,fonts,readTextFile} from "herdr";
+// Some variable UI fonts render regular and bold identically in GPUI.
+export const uiFont=typeof fonts==="function"&&fonts().includes("Liberation Sans")?"Liberation Sans":null;
 const green=()=>settings().dark?"#61cf93":"#107648";
 import { div } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
-import { agents, panes, terminals, shared, setShared, closeOverlay, exec, focused, home, openOverlay, props, run, spaces, theme } from "herdr";
+import { h_flex, v_flex, Editor, EditorState, Input, InputState, Textarea, TextareaState, TextView } from "gpui-base";
+import { notify, agents, panes, terminals, shared, setShared, closeOverlay, exec, focused, home, openOverlay, props, run, spaces, theme } from "herdr";
 
 const root = () => home()+"/Projects/agent-workspace";
+const canReview=()=>!standalone()&&!spaces().some(s=>s.active&&s.machine);
 const local = () => !standalone() && spaces().find(s=>s.active && !s.machine && s.folder===root());
 const session = () => home()+"/.config/herdr-app/mods/workspace-plus/bin/ws-session";
 const labels = {claude:"Claude Code",codex:"Codex",vibe:"Mistral Vibe"};
-const titles = {budget:"Run with budget",new:"New review",archive:"Review history & statistics",detail:"Review"};
+const titles = {budget:"Run with budget",new:"New review",archive:"Reviews",detail:"Review"};
 export function show(screen,path,page="Plan",focus={}) {
   const large = screen==="detail" || screen==="archive";
-  openOverlay({mod:"workspace-plus",kind:"dialog",width:screen==="new"?0.9:large?0.82:580,
-    ...(screen==="new"?{height:0.9}:large?{height:0.84}:{}),props:{screen,page,...focus,...(path?{path}:{})}});
+  openOverlay({mod:"workspace-plus",kind:"dialog",width:screen==="new"?0.9:large?0.93:580,
+    ...(screen==="new"?{height:0.72}:large?{height:0.88}:{}),props:{screen,page,...focus,...(path?{path}:{})}});
 }
 export function target(raw) {
   const text=raw.trim();
@@ -28,10 +31,89 @@ export function target(raw) {
 
 export async function readRound(...args) {
   const r=await exec(home()+"/.local/bin/ws-reviews",args,{cwd:root()});
-  if (r.code && ["config","save-defaults","preview","chat"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
+  if (r.code && args[0]==="source")throw Error(r.stderr?.trim()||"Reviewed file unavailable");
+  if (r.code && ["enqueue","config","save-defaults","save-profile","preview","chat"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
+  if (r.code && args[0]?.startsWith("early/"))throw Error("Review unavailable. Select the current run in Reviews.");
   if (r.code) throw Error("Waiting for a readable local review log. Check the local Paseo reader if this persists.");
   return JSON.parse(r.stdout);
 }
+
+function locationLink(widget,view,id,file,n){
+  if(!file||file==="—")return widget;
+  return widget.id("path-"+id).cursor_pointer().text_color(theme().accent).hover(e=>e.underline())
+    .tooltip("Preview "+file+(n?":"+n:"")).on_click((_,cx)=>{
+      cx.stop_propagation();
+      openLocation(view,{file,line:n},cx);
+    });
+}
+function closeSource(view){
+  view.source?.code?.release();
+  view.source=null;
+}
+function resolveSource(ref){
+  return readRound("source",ref.route,ref.file,String(ref.line));
+}
+function openLocation(view,{file,line},cx){
+  closeSource(view);
+  const ref=view.source={route:view.path,file,line:Number(line??1)};
+  cx.notify();
+  cx.spawn(async cx=>{
+    try{
+      const target=await resolveSource(ref);
+      if(view.source!==ref)return;
+      const value=await readTextFile(target.path);
+      if(view.source!==ref)return;
+      if(value==null||value.includes("\0"))throw Error("Cannot preview this file");
+      const lines=value.split("\n");
+      if(target.line!==ref.line||lines[ref.line-1]==null)throw Error("Line unavailable");
+      const start=lines.slice(0,ref.line-1).reduce((sum,x)=>sum+x.length+1,0);
+      const t=theme();
+      const languages={py:"python",md:"markdown",go:"go",js:"javascript",ts:"typescript",rs:"rust",json:"json"};
+      ref.target=target;
+      // Native initial selection scrolls by logical line. Wrapping can hide the target.
+      ref.code=EditorState.new({readonly:true,value,line_numbers:true,font_size:13,soft_wrap:false,
+        language:languages[file.split(".").pop()]??"text",font_family:settings().font_family,
+        syntax:{keyword:t.ansi5,string:t.ansi2,comment:t.dim,number:t.ansi3,constant:t.ansi6,type:t.ansi4,function:t.ansi4}});
+      ref.code.set_selected_range({start,end:start+lines[ref.line-1].length});
+    }catch(e){ref.error=e.message;}
+    if(view.source===ref)cx.notify();
+  });
+}
+function openInCode(view,ref,cx){
+  if(view.source!==ref||!ref.code||ref.opening)return;
+  ref.opening=true;
+  ref.error=null;
+  cx.notify();
+  cx.spawn(async cx=>{
+    try{
+      const target=await resolveSource(ref);
+      if(view.source!==ref)return;
+      if(target.path!==ref.target.path||target.revision!==ref.target.revision||target.line!==ref.line)
+        throw Error("Reviewed file changed. Reopen the preview.");
+      const result=await exec("code",["--goto",target.path+":"+target.line],{cwd:home()});
+      if(result.code!==0)throw Error("Could not open VS Code");
+    }catch(e){ref.error=e.message;}
+    ref.opening=false;
+    if(view.source===ref)cx.notify();
+  });
+}
+function withSource(view,main,t){
+  const body=(view.widePanel?h_flex():v_flex()).flex_1().min_h(0).gap(5).child(main.min_w(0));
+  const ref=view.source;
+  if(!ref)return body;
+  const box=v_flex().min_h(0).border_color(t.border)
+    .when(view.widePanel,e=>e.w("57%").h_full().border_l(1).pl(9))
+    .when(!view.widePanel,e=>e.h("54%").w_full().border_t(1).pt(6))
+    .child(line().gap(6).pb(6)
+      .child(fill().truncate().font_bold().child(ref.file.split("/").pop()+":"+ref.line).tooltip(ref.file))
+      .when(!!ref.code,e=>e.child(button("vs","Open in VS Code",(_,cx)=>openInCode(view,ref,cx),false,ref.opening)))
+      .child(button("dismiss-source","×",(_,cx)=>{closeSource(view);cx.notify();}).tooltip("Close file preview")));
+  if(ref.error)box.child(paragraph(ref.error).text_color(t.ansi1));
+  if(ref.code)box.child(Editor.new(ref.code).flex_1().min_h(0));
+  else if(!ref.error)box.child(muted("Reading…"));
+  return body.child(box);
+}
+
 
 function button(id,label,click,on=false,disabled=false) {
   const t=theme();
@@ -43,7 +125,11 @@ const text=(s,size=12)=>div().text_size(size).flex_none().child(String(s));
 const muted=s=>text(s).text_color(theme().muted);
 const line=()=>h_flex().gap(8).items_center().flex_none();
 const fill=()=>div().min_w(0).flex_1();
-const heading=s=>text(s,13).font_semibold().pt(6);
+const heading=s=>text(s,14).font_bold().pt(5).pb(2);
+function settingsRow(settings){
+  return line().gap(15).flex_wrap().children(settings.map(({key,value})=>
+    line().gap(5).child(muted(key[0].toUpperCase()+key.slice(1))).child(text(value,12.5).font_semibold())));
+}
 const scroll=id=>v_flex().id(id).flex_1().min_h(0).gap(6).overflow_y_scrollbar().mode("hover");
 const selectable=(id,click)=>line().id(id).px(9).py(6).rounded(6).cursor_pointer().hover(s=>s.bg(theme().hover)).on_click(click);
 
@@ -88,17 +174,17 @@ function evidence(value,compact=false){
   for(const [label,v] of setup)box.child(field(label,v.replace(/\. (?=[A-Z][a-z]+\s)/g,".\n")));
   return box;
 }
-function reading(r,f,back,owner){
+function reading(r,f,owner){
   const t=theme();
   const list=scroll("read-"+f.index).gap(10).px(12);
-  list.child(line().child(button("back-findings","‹ Findings",back)).child(text("#"+f.index)).child(muted(f.band||""))
+  list.child(line().child(text("#"+f.index)).child(muted(f.band||""))
     .child(text(f.state.toLowerCase()).font_semibold().text_color(f.state==="CONFIRMED"?green():t.muted)));
-  const body=v_flex().w_full().max_w(800).gap(8).flex_none();
+  const body=v_flex().w_full().min_w(0).max_w(1060).gap(8).flex_none();
   body.child(paragraph(f.title).text_size(16).font_semibold().line_height("22px"));
-  body.child(paragraph([f.file,f.line].filter(Boolean).join(":")).text_color(t.muted));
+  body.child(locationLink(paragraph([f.file,f.line].filter(Boolean).join(":")).text_color(t.muted),owner,"reading-"+f.index,f.file,f.line));
   if(f.finder)body.child(field("Found by",Array.isArray(f.finder)?f.finder.join(", "):f.finder));
   for(const [i,j] of f.judges.entries()){
-    body.child(div().h(1).bg(t.border)).child(field("Judged by",[j.model||"Unknown model",j.batch,j.source,j.state].filter(Boolean).join(" · ")));
+    body.child(div().h(1).bg(t.border)).child(field("Judged by",[j.model||"Unknown model",j.batch,j.source,j.state===f.state?null:j.state].filter(Boolean).join(" · ")));
     for(const [key,val] of Object.entries({Summary:j.summary,Evidence:j.evidence,Refutation:j.refuted,Details:j.details,Fix:j.fix,Reproduction:j.proof})){
       if(!val||val===f.title)continue;
       if(key==="Evidence"){
@@ -112,6 +198,10 @@ function reading(r,f,back,owner){
   }
   return list.child(h_flex().justify_center().child(body));
 }
+function appName(name){
+  if(!name||name==="—"||name==="-")return "Unspecified";
+  return ({claude:"Claude Code",vibe:"Mistral Vibe",codex:"Codex"})[name]??name;
+}
 function tabulate(content,table,view,cxKey){
   const t=theme();
   const {columns,rows}=table;
@@ -119,72 +209,273 @@ function tabulate(content,table,view,cxKey){
     columns[0]==="Stage"?["Stage","Model","Harness","Effort","Agents"]:columns;
   const idx=shown.map(k=>columns.indexOf(k)).filter(i=>i>=0);
   const render=(values,head=false)=>{
-    const row=h_flex().gap(8).px(8).py(6).flex_none().rounded(5).text_size(12).when(head,e=>e.bg(t.raised).text_color(t.muted));
+    const row=h_flex().gap(8).px(8).py(4).flex_none().rounded(5).text_size(head?11.5:12.5).when(head,e=>e.bg(t.raised).text_color(t.muted).font_semibold());
     for(const i of idx){
-      const key=columns[i],v=values[i]||"—";
+      const key=columns[i],value=key==="Harness"?(head?"App":appName(values[i])):values[i]??"—";
+      const v=key==="Stage"&&!head&&columns.includes("Agents")?
+        String(value).replace(/ x(\d+)$/, (suffix,n)=>n===String(values[columns.indexOf("Agents")])?"":suffix):value;
       const num=["Agents","Files","Code lines","Finder","+/-","Tier","Score","Effort","Review effort","Harness","Kind"].includes(key);
-      row.child(div().min_w(0).when(num,e=>e.w(63).flex_none()).when(!num,e=>e.flex_1())
-        .child(String(v).replace(/(\S{24})(?=\S)/g,"$1\u200b")));
+      const valueCell=div().min_w(0).when(num,e=>e.w(key==="Harness"?104:["Code lines","Review effort"].includes(key)?83:60).flex_none()).when(!num,e=>e.flex_1())
+        .when(!head&&i===idx[0],e=>e.font_semibold())
+        .when(!head&&key==="Projected USD",e=>e.font_semibold().text_color(t.accent))
+        .child(String(v).replace(/(\S{24})(?=\S)/g,"$1\u200b"));
+      row.child(!head&&key==="File"?locationLink(valueCell,view,cxKey+"-table-"+v,v,1):valueCell);
     }
     return row;
   };
   content.child(render(columns,true));
   rows.forEach((r,i)=>{
     const k=cxKey+"-"+i;
-    const expanded=view.tableKey===k;
-    content.child(render(r).id("row-"+k).cursor_pointer().hover(e=>e.bg(t.hover)).on_click((_,cx)=>{
-      view.tableKey=expanded?null:k;cx.notify();
+    const expanded=!view.foldedPlans?.has(k);
+    if(idx.length===columns.length){content.child(render(r));return;}
+    content.child(render(r).tooltip(expanded?"Hide details":"Show details").id("row-"+k).cursor_pointer().hover(e=>e.bg(t.hover)).on_click((_,cx)=>{
+      view.foldedPlans??=new Set();
+      if(expanded)view.foldedPlans.add(k);else view.foldedPlans.delete(k);
+      cx.notify();
     }));
-    if(expanded)for(const [j,name] of columns.entries())if(r[j])content.child(field(name,r[j]));
+    if(expanded){
+      const short=[];
+      for(const [j,name] of columns.entries()){
+        if(idx.includes(j)||r[j]==null||r[j]==="—"||r[j]==="")continue;
+        const key=({Harness:"App",Knob:"Focus",Reads:"Inputs"})[name]??name;
+        const value=name==="Harness"?appName(r[j]):String(r[j]);
+        if(value.length<30&&columns[0]==="Finder")short.push({key,value});
+        else content.child(line().px(8).gap(6).items_start()
+          .child(muted(key).w(70)).child(fill().child(paragraph(value).text_size(12.5).line_height("17px"))));
+      }
+      if(short.length)content.child(settingsRow(short).px(8).py(2));
+      if(i<rows.length-1)content.child(separator());
+    }
   });
 }
+function orderedFindings(findings){
+  const rank=f=>f.state==="REFUTED"?2:f.state==="CONFIRMED"?0:1;
+  return [...findings].sort((a,b)=>rank(a)-rank(b)||Number(a.index)-Number(b.index));
+}
+function outcomes(r,view){
+  const t=theme(),filters=view.page==="Findings";
+  const bar=filters?line().gap(3).flex_wrap():v_flex().min_w(0).flex_none().gap(0);
+  const states=[...new Set(orderedFindings(r.findings).map(f=>f.state))];
+  if(filters)states.unshift("All");
+  for(const state of states){
+    const items=state==="All"?r.findings:r.findings.filter(f=>f.state===state);
+    const bands=new Map();
+    for(const {band} of items)if(band)bands.set(band,(bands.get(band)??0)+1);
+    const ink=state==="CONFIRMED"?green():state==="REFUTED"?t.muted:t.accent;
+    const label=state[0]+state.slice(1).toLowerCase();
+    const tip=[...bands].map(([band,n])=>band+" × "+n).join(" · ");
+    bar.child(selectable("verdict-"+state,(_,cx)=>{
+      view.select("Findings",cx);view.state=state;
+    }).gap(5).px(7).py(2).text_color(ink).tooltip(filters&&tip?tip:"Show "+label.toLowerCase()+" findings")
+      .when(filters&&(view.state??"All")===state,e=>e.bg(t.selected))
+      .when(state!=="All",e=>e.child(text(items.length,14).font_bold().when(!filters,e=>e.w(21).text_right())))
+      .child(text(label,13).font_semibold().when(!filters,e=>e.w(78)))
+      .when(!filters&&!!tip,e=>e.child(paragraph(tip).text_size(12.5).text_color(t.foreground).flex_1())));
+  }
+  return bar;
+}
+
 function overview(r,content,view){
+  const unresolved=r.findings.filter(f=>["PLAUSIBLE","UNVERIFIED"].includes(f.state));
+  const box=outcomes(r,view);
+  if(unresolved.length){
+    const attention=v_flex().min_w(0).gap(2);
+    for(const f of unresolved)attention.child(dataRow("verify-"+f.index,(_,cx)=>{
+      view.select("Findings",cx);view.item=f.index;
+    }).items_start().child(text("Verify #"+f.index,13).font_bold().text_color(theme().accent))
+      .child(fill().child(paragraph(f.title))).child(muted("›")));
+    if(view.wide)content.child(h_flex().w_full().gap(12).items_start().flex_none()
+      .child(box.w("47%")).child(attention.flex_1().pl(8).border_l(1).border_color(theme().border)));
+    else content.child(box).child(attention.flex_none());
+  }else if(r.findings.length)content.child(box);
+
   const c=r.config;
-  const label=c.settings.map(x=>x.key+" "+x.value).join("   ·   ");
-  if(label)content.child(paragraph(label));
   const setup=r.setup;
   const tables=setup?.tables??[];
-  for(const s of setup?.info??[])if(s.startsWith("Projected round"))content.child(paragraph(s).text_color(theme().muted));
-  if(!tables.length){
-    content.child(muted("Original projection unavailable · showing the saved assignments"));
+  if(!tables.length&&!r.findings.length){
+    content.child(muted(r.status==="running"?"Waiting for the first verdicts.":"No structured verdicts recorded."));
     const stages=c.planned.length?c.planned:c.crews.map(x=>({...x,stage:x.kind}));
     if(stages.length)tabulate(content,{columns:["Stage","Model","Harness","Effort","Agents"],rows:stages.map(x=>[x.stage,x.model,x.harness,x.effort,x.count])},view,"saved");
-    for(const f of c.finders)content.child(field("Finder",[f.bundle,f.run?.model,...(f.angles??[])].filter(Boolean).join(" · ")));
   }
-  const titles={Stage:"Stages",Finder:"Finders",Guarantee:"Guarantees",Model:"Cost projection",File:"Files and risk"};
+  const titles={Stage:"Planned assignments",Finder:"Finders",Guarantee:"Guarantees",Model:"Cost projection",File:"Files and risk"};
   tables.forEach((table,i)=>{
-    content.child(heading(titles[table.columns[0]]||"Plan"));
+    const open=!view.closedTables?.has(i);
+    content.child(separator());
+    content.child(selectable("table-"+i,(_,cx)=>{
+      view.closedTables??=new Set();
+      if(open)view.closedTables.add(i);else view.closedTables.delete(i);
+      cx.notify();
+    }).py(2).child(text(open?"▾":"▸").text_color(theme().accent))
+      .child(text(titles[table.columns[0]]||"Plan",13).font_bold()).child(muted(table.rows.length)));
+    if(!open)return;
+    if(i===0)for(const s of setup.info??[])if(s.startsWith("Projected round"))content.child(paragraph(s).text_color(theme().muted));
     tabulate(content,table,view,String(i));
     if(table.columns[0]==="Model")for(const s of setup.info)if(s.startsWith("Projected cost"))content.child(paragraph(s));
   });
-  if(c.guarantees.length)content.child(heading("Guarantees"));
-  for(const g of c.guarantees)content.child(field(g.id||"Guarantee",g.statement||JSON.stringify(g)));
 }
-function bounds(r,content){
-  if(!r.bounds?.length)content.child(muted("No bounds recorded in this round yet."));
-  for(const [i,b] of (r.bounds??[]).entries()){
-    const row=v_flex().px(8).py(7).gap(4).flex_none();
-    row.child(paragraph((i+1)+". "+(b.guards||b.statement||JSON.stringify(b))).font_medium())
-       .child(muted([b.file,b.line].filter(Boolean).join(":")));
-    for(const rep of Array.isArray(b.reports)?b.reports:[])row.child(field("Finder "+(rep.finder??"—"),rep.settled_by||rep.evidence||"Reported"));
-    content.child(row).child(div().h(1).bg(theme().border));
+
+// Shared rows for the launch configuration and measured assignments.
+function configuration(r,content,view){
+  const c=r.config;
+  if(c.words||c.command)content.child(field("Request",c.words||c.command,true));
+  for(const [name,items] of Object.entries({"Planned models":c.planned,"Recorded agents":c.crews,
+      Bundles:c.bundles,Finders:c.finders,Guarantees:c.guarantees})){
+    if(!items.length)continue;
+    content.child(separator()).child(heading(name));
+    const models=["Recorded agents","Planned models","Finders"].includes(name);
+    const counts=items.some(item=>Number.isFinite(item.count));
+    if(models)content.child(tableHead().child(cell(name==="Finders"?"Scope":"Role"))
+      .child(cell("Model")).child(cell("App",112,false,"Program that runs the model")).child(cell("Effort",84)).when(counts,e=>e.child(cell("Agents",58,true))));
+    for(const [i,entry] of items.entries()){
+      const item={...entry,...entry.run},key=name+"-"+i;
+      const title=item.stage||item.kind||item.bundle||item.id||item.label||String(i+1);
+      const fields=Object.entries(item).filter(([k,v])=>v!=null&&String(v)!==""&&k!=="run"&&
+        !(models&&["stage","kind","model","harness","effort","count","bundle"].includes(k)));
+      const open=!view.foldedSettings?.has(key);
+      const row=fields.length?dataRow(key,(_,cx)=>{
+        view.foldedSettings??=new Set();
+        if(open)view.foldedSettings.add(key);else view.foldedSettings.delete(key);
+        cx.notify();
+      }):tableRow();
+      row.child(cell((fields.length?open?"▾ ":"▸ ":"")+String(title).replaceAll("_"," ")).font_semibold());
+      if(models)row.child(cell(item.model)).child(cell(appName(item.harness),112)).child(cell(item.effort||"Unspecified",84)).when(counts,e=>e.child(cell(item.count,58,true)));
+      content.child(row);
+      if(open&&fields.length){
+        const short=[];
+        for(const [k,v] of fields){
+          const label=({tokensIn:"Tokens in",tokensOut:"Tokens out"})[k]??k;
+          if(typeof v!=="object"&&String(v).length<35)short.push({key:label,value:String(v)});
+          else content.child(field(label,typeof v==="object"?JSON.stringify(v):String(v),true));
+        }
+        if(short.length)content.child(settingsRow(short).px(8).py(3));
+      }
+    }
+  }
+  if(r.status==="Needs decision"){
+    const session=decisionChoices(r.documents?.["plan.md"])?.session;
+    if(session){
+      // The plan can end with a runner footer, separate from the last setting.
+      const notes=session.replace(/\nCost: [\d.]+, cache write 1h \d+, 5m \d+, read \d+\s*$/,"");
+      content.child(separator());
+      planFacts(view,content,"session-"+view.path,notes,theme());
+    }
   }
 }
 
-export function stageGroups(r) {
-  // Preserve the recorded phases. A solo or triage job has its own workflow.
-  const names={planner:"Plan",finder:"Find",reflector:"Reflect",drafter:"Draft"};
-  const groups=new Map();
-  const simple=r.stages.some(s=>s.kind==="solo"||s.kind==="triage");
-  if (!simple) groups.set("Plan",[]);
-  for (const {kind} of r.stages) {
-    const title=names[kind]??(kind.charAt(0).toUpperCase()+kind.slice(1));
-    if(!groups.has(title)) groups.set(title,[]);
-    const keys=groups.get(title);
-    if(!keys.includes(kind)) keys.push(kind);
+// Shared compact table geometry. Give text the free space and align numbers.
+const tableRow=()=>line().px(7).py(4).gap(8).min_w(0);
+const tableHead=()=>tableRow().bg(theme().raised).rounded(4).font_bold().text_size(12).text_color(theme().foreground);
+function cell(value,width,right=false,tip=value){
+  return div().min_w(0).truncate().when(!!width,e=>e.w(width).flex_none())
+    .when(!width,e=>e.flex_1()).when(right,e=>e.text_right())
+    .child(String(value??"—")).when(!!tip,e=>e.tooltip(String(tip)));
+}
+function dataRow(key,click){
+  return tableRow().id(key).cursor_pointer().rounded(4)
+    .hover(e=>e.bg(theme().hover)).on_click(click);
+}
+function bounds(r,content,view){
+  if(!r.bounds?.length)return content.child(muted("No bounds recorded yet."));
+  const t=theme(),wide=view.wide;
+  const head=tableHead().child(cell("#",37)).child(cell("Rule"));
+  if(wide)head.child(cell("Location",193)).child(cell("Finder",58,true));
+  content.child(head);
+  for(const [i,b] of r.bounds.entries()){
+    const key="bound-"+i,open=!view.foldedRules?.has(key);
+    const reports=Array.isArray(b.reports)?b.reports:[];
+    const rule=b.guards||b.statement||JSON.stringify(b);
+    const full=[b.file,b.line].filter(Boolean).join(":");
+    const location=full.split("/").pop()||"—";
+    const finders=[...new Set(reports.map(q=>q.finder).filter(n=>n!=null))].join(", ")||"—";
+    const row=dataRow(key,(_,cx)=>{
+      view.foldedRules??=new Set();
+      if(open)view.foldedRules.add(key);else view.foldedRules.delete(key);
+      cx.notify();
+    }).when(open,e=>e.bg(t.raised))
+      .child(cell((open?"▾ ":"▸ ")+(i+1),37).font_bold().text_color(open?t.accent:t.muted))
+      .child(open?fill().child(paragraph(rule).font_bold()):cell(rule).text_size(13));
+    if(wide)row.child(locationLink(cell(location,193,false,full).font_bold().text_size(12),view,key,b.file,b.line))
+      .child(cell(finders,58,true));
+    else row.child(locationLink(cell(location,125,false,full),view,key,b.file,b.line));
+    content.child(row);
+    if(!open)continue;
+    const details=v_flex().pl(52).pr(12).pb(5).gap(4).flex_none();
+    if(!reports.length)details.child(muted("No report recorded."));
+    for(const rep of reports){
+      const notes=[...new Set([rep.settled_by,rep.evidence].filter(Boolean))];
+      if(!wide||reports.length>1)details.child(muted("Finder "+(rep.finder??"—")));
+      if(!notes.length)details.child(muted("No evidence recorded."));
+      for(const value of notes)details.child(paragraph(typeof value==="string"?value:JSON.stringify(value)));
+    }
+    content.child(details);
   }
-  if(!simple && !groups.has("Draft")) groups.set("Draft",[]);
+}
+
+export function tokens(n){
+  if(!Number.isFinite(n))return "—";
+  if(n<1000)return String(n);
+  return (n>=1e6?n/1e6:n/1e3).toFixed(1).replace(/\.0$/,"")+(n>=1e6?"M":"k");
+}
+const tokenColumns=[
+  ["input_tokens","In",74],["cache_read_input_tokens","Cache read",80],
+  ["cache_creation_input_tokens","Cache write",86],["output_tokens","Out",53]
+];
+function tokenTip(label,count){
+  return label+" · "+(Number.isFinite(count)?count.toLocaleString("en-US")+" tokens":"Unrecorded");
+}
+const separator=()=>div().h(1).w_full().flex_none().mt(2).mb(2).bg(theme().border);
+function overviewHeader(r,content){
+  // A reused result can contain the original call's metrics. Don't charge it twice.
+  const jobs=r.stages.filter(s=>s.state!=="cached");
+  const totals=tokenColumns.map(([key,label])=>{
+    const measured=jobs.filter(s=>Number.isFinite(s[key]));
+    const count=measured.length?measured.reduce((sum,s)=>sum+s[key],0):null;
+    return {label,count,n:measured.length};
+  });
+  const reported=totals.some(x=>x.n);
+  const settings=r.config.settings;
+  if(!settings.length&&!reported)return;
+  const row=line().w_full().py(3).flex_wrap().justify_between();
+  if(settings.length)row.child(settingsRow(settings));
+  if(reported){
+    const complete=jobs.filter(s=>tokenColumns.every(([key])=>Number.isFinite(s[key]))).length;
+    const coverage=complete===jobs.length?"":totals.some(x=>x.n!==complete)?" (partial)":" · "+complete+"/"+jobs.length+" jobs";
+    const usage=line().gap(12).flex_wrap().child(muted("Tokens"+coverage));
+    for(const {label,count,n} of totals){
+      usage.child(line().gap(4).child(muted(label)).child(text(tokens(count),13).font_bold())
+        .tooltip(tokenTip(label,count)+" · "+n+" of "+jobs.length+" jobs reported · excludes reused results"));
+    }
+    row.child(usage);
+  }
+  content.child(row).child(separator());
+}
+
+
+function stageTitle(kind){
+  const names={planner:"Plan",finder:"Find",reflector:"Reflect",drafter:"Draft"};
+  return names[kind]??(kind.charAt(0).toUpperCase()+kind.slice(1));
+}
+
+export function stageGroups(r) {
+  // Group measured jobs only. A projection is not a completed stage.
+  const groups=new Map();
+  for(const {kind} of r.stages){
+    const title=stageTitle(kind);
+    if(!groups.has(title))groups.set(title,[]);
+    const kinds=groups.get(title);
+    if(!kinds.includes(kind))kinds.push(kind);
+  }
   return [...groups];
+}
+
+export function taskName(s,r){
+  if(stageTitle(s.kind)==="Find"){
+    const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label.split("@")[0]);
+    if(finder?.bundle)return [finder.bundle,s.files?.length?s.files.length+(s.files.length===1?" file":" files"):""].filter(Boolean).join(" · ");
+  }
+  const name=s.name??"";
+  if(name&&![s.kind,s.kind+"ing","Planning","Design judge"].some(x=>x.toLowerCase()===name.toLowerCase()))return name;
+  return {Plan:"Set the review scope",Design:"Assess the proposed change",Reflect:"Look for missed issues",Draft:"Write the review comment"}[stageTitle(s.kind)]||"";
 }
 
 // Checkpoints report work in progress. Only verdicts establish outcomes.
@@ -197,7 +488,8 @@ export function judgeInfo(s,r) {
   const tag=match?.[3]??"";
   const role=/:settle(?:-\d+)?$/.test(name)?"Tie-break":
     /:second(?:-\d+)?$/.test(name)?"Second pass":/:more(?:-\d+)?$/.test(name)?"Continuation":
-    s.wave==="followup"?"Follow-up":s.wave==="reflect"?"Reflection":"Judge";
+    "Judge";
+  const source={finder:"Find",reflect:"Reflect",followup:"Follow-up"}[s.wave];
   const linked=[];
   for(const f of r.findings??[]){
     const verdict=f.judges?.find(j=>j.label===s.label);
@@ -229,7 +521,7 @@ export function judgeInfo(s,r) {
   const count=assigned!=null && progress<=assigned?(known?progress:"—")+"/"+assigned:
     known?progress+" judged":"—";
   const workload=assigned!=null && progress<=assigned?count+(live?" reported":" judged"):known?count:"Count unknown";
-  return {role,linked,related,scope,topic,count,workload,current,assigned,judged,focus:focus && !/^\d+$/.test(focus)?focus:""};
+  return {role,source,linked,related,scope,topic,count,workload,current,assigned,judged,focus:focus && !/^\d+$/.test(focus)?focus:""};
 }
 
 function scanTitle(value) {
@@ -239,11 +531,325 @@ function scanTitle(value) {
   return sentence.slice(0,103).replace(/\s+\S*$/,"")+"…";
 }
 
+function blocks(value) {
+  const lines=value.replace(/\r\n/g,"\n").split("\n"),out=[];
+  let md=[];
+  const flush=()=>{if(md.join("").trim())out.push({md:md.join("\n").trimEnd()});md=[];};
+  for(let i=0;i<lines.length;i++){
+    const s=lines[i];
+    const fence=/^\s{0,6}(`{3,}|~{3,})(.*)$/.exec(s);
+    if(fence){
+      flush();
+      const stop=new RegExp("^\\s*"+fence[1][0]+"{"+fence[1].length+",}\\s*$");
+      const code=[];
+      while(++i<lines.length&&!stop.test(lines[i]))code.push(lines[i]);
+      out.push({lang:fence[2].trim(),code:code.join("\n")});
+      continue;
+    }
+    const summary=/^\s*<details[^>]*>\s*<summary>(.+?)<\/summary>\s*$/i.exec(s);
+    if(summary){
+      const end=lines.indexOf("</details>",i+1);
+      if(end>i){
+        flush();out.push({summary:summary[1],body:lines.slice(i+1,end).join("\n")});i=end;continue;
+      }
+    }
+    const title=/^(?:#{1,4}\s+|\*\*([^*]+:)\*\*\s*)(.*)$/.exec(s);
+    if(title){
+      flush();out.push({title:title[1]||title[2]});
+      if(title[1]&&title[2])md.push(title[2]);
+    }else if(/^[^#* \-].{2,72}:$/.test(s)&&!lines[i+1]){
+      flush();out.push({title:s});
+    }else {
+      if(!s.trim())flush();
+      else md.push(s);
+    }
+  }
+  flush();return out;
+}
+function codeHtml(value){
+  return value.split("\n").map(s=>s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+    .replace(/\t/g,"    ").replace(/^ +| {2,}/g,x=>"&nbsp;".repeat(x.length))||"&nbsp;").join("<br>");
+}
+// Give explicit Markdown lead-ins their own line. Preserve links, code spans,
+// continuation lines and nested lists in the native Markdown renderer.
+function prose(key,md,t,view){
+  const rich=(suffix,s)=>{
+    const links=new Map();
+    const linked=!view||s.includes("](")?s:s.replace(/\x60([\w./+-]+\.[\w-]+)(?::([1-9]\d*)(?:-\d+)?)?\x60/g,(span,file,n)=>{
+      if(file.startsWith("/")||file.split("/").includes("..")||(!n&&!file.includes("/")))return span;
+      const url="review-source-"+links.size;
+      links.set(url,{file,line:n});
+      return "["+span.slice(1,-1)+"]("+url+")";
+    });
+    const block=TextView.markdown(key+suffix,linked).selectable(true)
+      .text_size(14).line_height("22px").text_color(t.foreground);
+    if(links.size)block.on_link_click((url,cx)=>{
+      const ref=links.get(url);
+      if(ref)openLocation(view,ref,cx);
+    });
+    return block;
+  };
+
+  const group=v_flex().w_full().max_w(md.startsWith("|")?1120:860).min_w(0).gap(10).flex_none();
+  const parts=md.split(/\n(?=(?:[-+*]|\d+\.)\s+\*\*)/);
+  for(const [i,part] of parts.entries()){
+    const lead=/^(?:(-|\*|\+|\d+\.)\s+)?\*\*([^*\n]+)\*\*[ \t]*/.exec(part);
+    if(!lead){group.child(rich("-"+i,part));continue;}
+    const body=part.slice(lead[0].length).trimEnd();
+    const copy=v_flex().flex_1().min_w(0).gap(2)
+      .child(lead[2].includes("`")?rich("-title-"+i,"**"+lead[2]+"**").text_size(14):
+        paragraph(lead[2]).font_bold().text_size(14));
+    if(body)copy.child(rich("-text-"+i,body));
+    const item=h_flex().w_full().items_start().gap(9).flex_none();
+    if(lead[1]){
+      const numbered=/^\d/.test(lead[1]);
+      item.child(div().w(20).h(21).flex_none().flex().items_center().justify_center()
+        .text_color(t.accent).font_semibold().when(numbered,e=>e.rounded(5).bg(t.selected))
+        .child(numbered?lead[1].slice(0,-1):"•"));
+    }
+    group.child(item.child(copy));
+  }
+  return group;
+}
+function documentView(view,id,value,t){
+  const out=v_flex().min_w(0).w_full().flex_none().gap(9);
+  for(const [i,p] of blocks(value).entries()){
+    const key=id+"-"+i;
+    if(p.title){
+      if(i)out.child(div().mt(5).h(1).flex_none().bg(t.border));
+      out.child(h_flex().pl(9).border_l(3).border_color(t.accent).flex_none()
+        .child(paragraph(p.title).font_bold().text_size(16).line_height("22px")));
+    }
+    else if(p.summary){
+      const expanded=!view.collapsed?.has(key);
+      out.child(selectable(key,(_,cx)=>{
+        view.collapsed??=new Set();
+        if(expanded)view.collapsed.add(key);else view.collapsed.delete(key);
+        cx.notify();
+      }).bg(t.raised).child(text(expanded?"▾":"▸",14)).child(fill().child(paragraph(p.summary).font_bold()))
+        .child(muted(p.body.trim().split("\n").length+" lines")));
+      if(expanded)out.child(documentView(view,key,p.body,t));
+    }else if(p.code!=null){
+      out.child(v_flex().min_w(0).w_full().flex_none().p(11).gap(5).rounded(7).bg(t.raised)
+        .child(muted(p.lang||"Code").font_semibold())
+        .child(TextView.html(key,"<span>"+codeHtml(p.code)+"</span>").selectable(true)
+          .font_family(settings().font_family||"monospace").text_size(14).line_height("22px").text_color(t.foreground)));
+    }else out.child(prose(key,p.md,t,view));
+  }
+  return out;
+}
+function stamp(seconds){
+  const d=new Date(seconds*1000),pad=n=>String(n).padStart(2,"0");
+  return dayMonth(d.getTime()).slice(0,5)+"  "+pad(d.getHours())+":"+pad(d.getMinutes());
+}
+function draftFile(name){
+  return /^(?:design-comment|comment(?:[_.-][\w.-]+)?)\.md$/.test(name);
+}
+
+// Keep the source untouched for posting. Only fold known review headers.
+function draftParts(value){
+  const match=/^# Review: [^\n]+\nEvent: [^\n]+\nVerdict: ([^\n]+)\nModel: [^\n]+\nCommit: [^\n]+\n/.exec(value);
+  if(!match)return null;
+  const body=value.slice(match[0].length).trimStart().replace(/^## Body\s*\n/,"")
+    .replace(/^Overview: (.+)\n/,"$1\n\n")
+    .replace(/^(\[[^\n]+\n\n)?Open the code: (.+)\n/,"$1$2\n\n");
+  return {verdict:match[1].replace(/^(REQUEST CHANGES|COMMENT|APPROVE)\b[,.: ]*/,"**$1** "),body};
+}
+
 function drafts(r) {
   return r.files.filter(f=>/^(?:comment|draft)(?:[_.-].*)?\.md$/i.test(f));
 }
 
 const sections=["Plan","Workflow","Bounds","Findings","Configuration","Artifacts"];
+// Keep a plan's proof beside its claim. Unstructured Markdown stays readable.
+function planRows(md){
+  const parts=md.trim().split(/\n(?=[*+-] )/).map(row=>/^[*+-] \*\*([^*\n]+)\*\*\s+([\s\S]+)$/.exec(row));
+  return parts.every(Boolean)?parts.map(([,label,body])=>({label:label.replace(/:$/,""),body})):null;
+}
+
+function planFacts(view,box,key,md,t){
+  const rows=planRows(md);
+  if(!rows)return box.child(documentView(view,key,md,t));
+  for(const [i,{label,body}] of rows.entries()){
+    const row=(view.wide?h_flex().gap(10).items_start():v_flex().gap(1)).w_full().flex_none().px(7).py(2);
+    row.child(div().when(view.wide,e=>e.w(key.endsWith("-proof")?289:175).flex_none()).when(key.endsWith("-proof"),e=>e.pl(27)).child(paragraph(label).font_semibold()));
+    const value=prose(key+"-"+i,body,t,view);
+    box.child(row.child(view.wide?fill().child(value):value));
+  }
+}
+
+function planDisclosure(view,key,label,t){
+  const open=!view.closedDetails?.has(key);
+  return selectable(key,(_,cx)=>{
+    view.closedDetails??=new Set();
+    if(open)view.closedDetails.add(key);else view.closedDetails.delete(key);
+    cx.notify();
+  }).px(6).py(2).gap(6).child(text(open?"▾":"▸",13).text_color(t.accent))
+    .child(fill().child(paragraph(label).font_semibold()));
+}
+
+
+// Keep the saved plan intact. Only attach an action if both alternatives
+// unambiguously refer to different, named choices in that plan.
+export function decisionChoices(value){
+  const match=/^\*\*Options:\*\*\s*\n([\s\S]+?)^\*\*Your call:\*\*\s*([^\n]+)/m.exec(value??"");
+  if(!match)return null;
+  const options=[],seen=new Set();
+  for(const block of match[1].trim().split(/\n(?=\d+\.\s)/)){
+    const part=/^(\d+)\.\s+\*\*([^*\n]+)\*\*[ \t]*([\s\S]*)$/.exec(block);
+    if(!part||seen.has(part[1]))return null;
+    seen.add(part[1]);
+    const title=part[2].replace(/\.$/,"").replace(/\s*\(my pick\)$/i,"").replace(/^keep the head$/i,"Keep the current code");
+    if(!title)return null;
+    const body=part[3].trim().split(/\n(?=[ \t]*[-*+]\s+)/);
+    options.push({id:part[1],title,pick:/\(my pick\)\.?$/i.test(part[2]),effect:body.shift(),notes:body.join("\n").replace(/^[ \t]+(?=[*+-] )/gm,"").trim()});
+  }
+  const [,question,context]=/^(.+?\?)(?:\s+(.+))?$/.exec(match[2].trim())??[null,match[2].trim()];
+  const pair=/^should (?:we|I) (.+?),?\s+or (.+?)\?$/i.exec(question);
+  if(pair){
+    const steps=pair.slice(1).map(clause=>{
+      const verb=/^(raise|discuss|accept|choose) option (\d+) (with|and) (.+)$/i.exec(clause);
+      if(!verb||!seen.has(verb[2])||/\b(?:option\s+\d|or)\b/i.test(verb[4]))return null;
+      const discuss=/^(raise|discuss)$/i.test(verb[1]);
+      if(verb[3].toLowerCase()!==(discuss?"with":"and"))return null;
+      const action=discuss?"Discuss with "+verb[4]:verb[4].replace(/^run the round on the head$/i,"Continue the review");
+      return {id:verb[2],action:action.replace(/^./,c=>c.toUpperCase())};
+    });
+    if(steps.every(Boolean)&&steps[0].id!==steps[1].id){
+      for(const step of steps)options.find(o=>o.id===step.id).action=step.action;
+    }
+  }
+  const preference=/\bYour standing note is to ([^.?!]+), which favou?rs option (\d+)\.$/i.exec(context??"");
+  const preferred=options.find(o=>o.id===preference?.[2]);
+  if(preferred)preferred.preference=preference[1];
+  const rest=value.replace(match[0],"").trim();
+  const session=/^\*\*For the session:\*\*\s*([\s\S]+)$/m.exec(rest);
+  const background=session?rest.slice(0,session.index).trim():rest;
+  const list=/^\*\*([^*\n]+):\*\*[ \t]*\r?\n([-*+] [\s\S]+)$/m.exec(background);
+  const facts=list&&planRows(list[2]);
+  return {options,question:question.replace(/^./,c=>c.toUpperCase()),context,
+    rest:facts?background.slice(0,list.index).trim():background,
+    heading:facts?list[1]:null,facts,session:session?.[1]};
+}
+
+
+// Planning and design run before the main log exists. Use the same review
+// surface without advertising empty sections or unrecorded work.
+function visibleSections(r){
+  return r?.documents?sections.filter(name=>name!=="Bounds"&&name!=="Findings"):sections;
+}
+export function reviewData(r){
+  if(!r.documents)return r;
+  const ref=target(r.name);
+  const [repo,number]=ref.split("#");
+  const stages=(r.steps??[]).map(s=>({...s,...s.tokens,kind:s.name==="Plan"?"plan":"design",label:s.name}));
+  const running=r.active && (r.stage==="Design judge"?"design":r.stage==="Planning"?"plan":null);
+  if(running&&!stages.some(s=>s.kind===running))stages.push({kind:running,label:r.stage,name:r.stage,state:"running"});
+  const priced=stages.filter(s=>Number.isFinite(s.cost));
+  const p=r.plan??{};
+  const settings=Object.entries({Preset:p.preset,Scope:p.scope,Profile:r.profile,Design:p.design,"Critical path":p.critical_path})
+    .filter(([,value])=>value!=null).map(([key,value])=>({key,value}));
+  return {...r,stages,target:ref?{repo,number}:null,project:r.name,title:r.title||"Review in preparation",
+    files:Object.keys(r.documents),findings:[],bounds:[],totals:{},status:r.stage,
+    recordedUSD:priced.length?{amount:priced.reduce((n,s)=>n+s.cost,0),priced:priced.length,total:stages.length}:null,
+    config:{settings,planned:[],crews:stages.map(s=>({kind:s.name,model:s.model,harness:s.harness,effort:s.effort})),
+      bundles:[],finders:[],guarantees:[]}};
+}
+
+function reviewList(stats,runs,query,days,now=Date.now(),jobs=[]){
+  const rows=new Map(stats.list.map(r=>[r.path,{...r}]));
+  // A worktree may know the full PR name for only one sibling round.
+  // Only resolve an alias inside the same directory with an exact slug match.
+  const siblings=new Map();
+  const directory=path=>path.slice(0,path.lastIndexOf("/"));
+  for(const r of runs)if(r.path&&target(r.name)){
+    const dir=directory(r.path);
+    if(!siblings.has(dir))siblings.set(dir,new Set());
+    siblings.get(dir).add(r.name);
+  }
+  const normal=s=>s.toLowerCase().replaceAll("-"," ");
+  const needle=normal(query);
+  for(const r of runs){
+    const path=r.path||(r.run?"early/"+r.run:null);
+    if(!path)continue;
+    const row=rows.get(path);
+    if(!row){
+      if(r.path&&!r.active&&!r.worktree)continue;
+      const updated=r.time*1000;
+      if(days && updated<now-days*86400000)continue;
+      const refs=r.path&&siblings.get(directory(r.path));
+      const ref=refs?.size===1?[...refs][0]:null;
+      const id=ref&&ref.replace(/[\\/#]/g,"-")===r.name?ref:r.name;
+      if(/^#\d+$/.test(needle)?!id.endsWith(needle):
+          !normal([id,r.name,r.title,r.worktree,path].join(" ")).includes(needle))continue;
+      rows.set(path,{path,id,round:r.path?.split("/").pop(),title:r.title||r.worktree||"",worktree:r.worktree,updated,status:r.stage});
+    }
+    if(r.active)Object.assign(rows.get(path),{active:true,status:r.phase||r.stage});
+  }
+  for(const job of jobs){
+    const id=job.target,path=job.round||job.plan?.round;
+    if(days&&job.updated<now-days*86400000)continue;
+    const matches=[...rows.values()].filter(r=>r.path===path||r.id?.toLowerCase()===id.toLowerCase()&&r.updated>=job.updated-3000&&!r.worktree);
+    const row=matches.find(r=>r.path===path)||matches[0];
+    if(row&&(job.state==="finished"||job.state==="running"||row.active&&job.state!=="planning"))continue;
+    const status=({planning:"Planning",starting:"Starting",ready:"Ready to start",decision:"Needs decision",failed:"Failed",running:"Running",finished:"Report saved"})[job.state];
+    const title=job.state==="ready"?["Edit & start",job.plan.scope,job.plan.width,job.plan.cost!=null?"~$"+job.plan.cost:"Unpriced"].join(" · "):
+      job.state==="decision"&&job.reason==="design"?job.plan?.why:job.message||row?.title||(job.state==="planning"?"Sizing the change":"");
+    if(!row&&!(/^#\d+$/.test(needle)?id.endsWith(needle):normal([id,title,status].join(" ")).includes(needle)))continue;
+    const key=row?.path||path||"job-"+id;
+    rows.set(key,{...row,id,path:key,status,title,job,updated:job.updated,active:["planning","starting","running"].includes(job.state)});
+  }
+  return [...rows.values()].sort((a,b)=>Number(!!b.active)-Number(!!a.active)||b.updated-a.updated);
+}
+export function jobStatus(state,t,stale=false){
+  if(state==="running")return stale?["Unknown",t.muted]:["Running",t.accent];
+  if(state==="done")return ["Done",green()];
+  if(state==="cached")return ["Cached",green()];
+  if(state==="died"||state==="failed")return ["Failed",t.blocked];
+  if(state==="stopped")return ["Stopped",t.blocked];
+  return [state||"Unknown",t.muted];
+}
+
+export function workflow(r,open,view,compact=false) {
+  const t=theme();
+  const graph=v_flex().gap(3).flex_none();
+  let row;
+  const parts=stageGroups(r);
+  for (const [i,[title,kinds]] of parts.entries()) {
+    const stages=r.stages.filter(s=>kinds.includes(s.kind));
+    const count=stages.filter(s=>["done","cached"].includes(s.state)).length;
+    const failed=stages.filter(s=>["died","failed"].includes(s.state)).length;
+    const stopped=stages.filter(s=>s.state==="stopped").length;
+    const cached=stages.filter(s=>s.state==="cached").length;
+    const active=view?.filter?.title===title || (title==="Design" && view?.file==="design-comment.md");
+    const live=stages.filter(s=>s.state==="running").length;
+    const stale=!!live && !!view?.error;
+    const color=stale?t.muted:live?t.accent:failed||stopped?t.blocked:count===stages.length?green():t.muted;
+    const complete=count===stages.length;
+    const progress=[[live,stale?"unknown":"running"],[count,"finished"],[stopped,"stopped"],[failed,"failed"]]
+      .filter(([n])=>n).map(([n,state])=>n+" "+state);
+    const time=stages.length===1&&!live&&!cached?elapsed(stages[0]):null;
+    const detail=title==="Design"&&r.files.includes("design-comment.md")?"Draft saved":
+      cached===stages.length?"Cached":stages.length>1?stages.length+" jobs":time&&time!=="—"?time:"";
+    const summary=[title,progress.join(" · ")||"No result",detail].filter(Boolean).join(" · ");
+    if(!i||compact&&parts.length>4&&i%3===0){
+      if(row)graph.child(row);
+      row=h_flex().gap(compact?3:5).flex_none();
+    }else if(!compact)row.child(text("→").text_color(t.dim));
+    const inline=compact||view?.wide&&parts.length<=5;
+    const extra=complete?detail:progress.join(" · ");
+    row.child((inline?h_flex().items_center():v_flex()).id("node-"+i).flex_1().min_w(0).gap(inline?7:1).px(compact?4:8).py(4).rounded(5)
+      .bg(active||live&&!stale?t.selected:t.raised).border_b(2).border_color(active?t.accent:t.raised).cursor_pointer().hover(s=>s.bg(t.hover))
+      .tooltip(summary).accessibility_label(summary).on_click((_,cx)=>open(title,cx))
+      .child(line().gap(compact?3:6)
+        .child(complete?text("✓",13).font_bold().text_color(color):div().size(6).rounded_full().bg(color))
+        .child(text(title,compact?11.5:13).font_bold().text_color(active?t.accent:t.foreground)))
+      .when(!compact&&!!extra,e=>e.child(div().min_w(0).text_size(11.5).truncate().text_color(color).child(extra))));
+  }
+  if(row)graph.child(row);
+  return graph;
+}
+
 export class Dialog {
   constructor(p,cx) {
     this.p=p;
@@ -253,9 +859,9 @@ export class Dialog {
       cx.bind_keys([{keystroke:"ctrl-enter",action:"ws_run",context:"ReviewComposer"},
         {keystroke:"ctrl-shift-enter",action:"ws_plan",context:"ReviewComposer"}]);
     }
-    if(p.screen==="new")this.editor=new ReviewEditor(cx,readRound,p.custom);
+    if(p.screen==="new")this.editor=new ReviewEditor(cx,readRound,p.custom,p.job);
     this.page=p.page==="Read"?"Findings":p.page??"Plan";
-    this.query=p.screen==="archive"?(p.path??""):"";
+    this.query=p.screen==="archive"?(p.path??""):p.job?.target||"";
     if(p.screen==="budget"){
       this.provider="claude";
       this.cap=InputState.new({placeholder:"USD limit"});
@@ -272,26 +878,41 @@ export class Dialog {
           cx.timer.after(220,cx=>{if(this.query===stamp)this.loadStats(cx);});
         }
         cx.notify();});
+      if(p.job)this.input.set_value(p.job.target);
       this.input.focus();
     }
-    if (p.screen==="archive"){this.days=0;this.loadStats(cx);}
+    if (p.screen==="archive"){
+      this.days=0;this.loadStats(cx);
+      cx.timer.every(4000,cx=>{if(!this.busy)this.loadStats(cx,true);});
+    }
     if (p.screen==="detail") {
       this.request(cx,async()=>{
         this.path=p.path??(await readRound())[0]?.path;
         if (!this.path) throw Error("No local review logs yet.");
-        const review=await readRound(this.path);
-        if(p.stage)this.openStage(p.stage,review,cx,p.job);
+        const review=await this.loadReview();
+        if(!visibleSections(review).includes(this.page))this.page="Plan";
+        if(p.page==="Design comment")this.openStage("Design",review,cx);
+        else if(p.stage)this.openStage(p.stage,review,cx,p.job);
         if(p.finding!=null)this.item=p.finding;
-        if(p.page==="Read")this.item=[...review.findings].sort((a,b)=>Number(a.index)-Number(b.index))[0]?.index;
+        if(p.page==="Read")this.item=orderedFindings(review.findings)[0]?.index;
         return review;
       });
-      cx.timer.after(500,cx=>{if(this.path)this.findChat(cx);});
-      cx.timer.every(3500,cx=>{if(this.path&&!this.origin&&!this.chatPending)this.findChat(cx);});
+      this.autoChat=p.openChat;
+      const checkChat=cx=>{
+        if(!this.data||this.started||this.chatPending||this.origin)return;
+        this.findChat(cx,this.autoChat);
+      };
+      cx.timer.after(150,checkChat);
+      cx.timer.every(1500,checkChat);
       cx.timer.every(1000,cx=>{
         if(!this.path || this.file || this.busy)return;
-        if(this.data?.status!=="running" && Date.now()-(this.lastPoll??0)<3500)return;
+        if(this.conversation){
+          if(!this.chatPending)this.readChat(cx);
+          return;
+        }
+        if(this.data?.status!=="running" && !this.data?.active && Date.now()-(this.lastPoll??0)<3500)return;
         this.lastPoll=Date.now();
-        this.request(cx,()=>readRound(this.path));
+        this.request(cx,()=>this.loadReview());
       });
     }
   }
@@ -302,7 +923,10 @@ export class Dialog {
     cx.spawn(async cx=>{
       try {
         const data=await fn();
-        if(ticket===this.ticket) {this.data=data;this.error=null;}
+        if(ticket===this.ticket) {
+          this.data=data;this.error=null;
+          if(this.p.screen==="detail"&&this.autoChat&&!this.origin)this.findChat(cx,true);
+        }
       } catch(e) {
         if(ticket===this.ticket) this.error=e.message;
       } finally {
@@ -311,17 +935,50 @@ export class Dialog {
     });
   }
 
-  start(mode,ref,batch) {
-    if (!local() || this.started || this.voice) return;
+  enqueue(kind,ref,options,cx){
+    this.started=true;
+    this.editor.message="Starting…";
+    cx.notify();
+    cx.spawn(async cx=>{
+      try{
+        await readRound("enqueue",kind,ref,JSON.stringify(options));
+        notify({title:ref,body:(kind==="prefill"?"Planning":"Review started")+" · Open Reviews to track it",action:{name:"workspace-plus.archive"}});
+        closeOverlay(this.p.overlay);
+      }catch(e){this.started=false;this.editor.message="";this.error=e.message;cx.notify();}
+    });
+  }
+  inspectPlan(){
+    if(this.p.job?.plan?.round)show("detail",this.p.job.plan.round,"Plan",{historyOverlay:this.p.overlay});
+  }
+  start(mode,ref,batch,cx) {
+    if (!canReview() || this.started || this.voice || !this.query.trim() || this.query.length>4000) return;
     const options=this.editor.validated(batch);
     if(!options)return;
+    const job=this.p.job;
+    if(job&&(ref!==job.target||job.reason==="design"||mode==="review"&&job.stale||mode==="plan"&&job.state!=="failed"))return;
+    if(job?.plan?.head&&options.head!==job.plan.head)return;
+    if(mode==="plan"&&job?.state==="failed"&&job.stale){
+      // Retry the new head only through an explicit replan.
+      const retry={...options};delete retry.head;
+      return this.enqueue("prefill",ref,retry,cx);
+    }
+    if(this.editor.cfg.prefill&&ref&&!options.source&&cx){
+      return this.enqueue(mode==="plan"?"prefill":"review",ref,options,cx);
+    }
     this.started=true;
     const refs=batch?[...this.query.matchAll(/\b([\w-]+\/[\w.-]+)(?:#|\/pull\/)([1-9]\d*)\b/g)]:[];
     const subject=ref||(refs.length?refs[0][1]+"#"+refs[0][2]+(refs.length>1?" +"+(refs.length-1):""):"Batch");
     const name=(mode==="plan"?"Plan":"Review")+" · "+subject;
-    followReview(local(),name,ref,refs.map(m=>m[1]+"#"+m[2]));
-    run("tab.new",{space:local().id,folder:root(),name,
-      argv:[session(),"start","--id-env","HC_TERMINAL_ID","claude",mode,ref||this.query.trim(),JSON.stringify(options)]});
+    const space=local()||spaces().find(s=>!s.machine&&s.folder===root());
+    const targets=refs.map(m=>m[1]+"#"+m[2]);
+    const argv=[session(),"start","--id-env","HC_TERMINAL_ID","claude",mode,ref||this.query.trim(),JSON.stringify(options)];
+    if(space){
+      followReview(space,name,ref,targets);
+      run("tab.new",{space:space.id,folder:root(),name,argv});
+    }else{
+      openProgress({refs:ref?[ref]:targets,start:Date.now()});
+      run("space.new",{machine:"",folder:root(),tab:name,argv});
+    }
     closeOverlay(this.p.overlay);
   }
 
@@ -351,74 +1008,103 @@ export class Dialog {
   launch() {
     const ref=target(this.query);
     const batch=!ref && !!this.query.trim();
-    return this.editor.render(this,ref,batch,!!local(),{button,line,muted,text,fill,scroll,paragraph,mic});
+    return this.editor.render(this,ref,batch,canReview(),{button,line,muted,text,fill,scroll,paragraph,mic});
   }
-  loadStats(cx){
-    this.request(cx,()=>readRound("stats",String(this.days),this.query.trim()));
+  loadStats(cx,refresh=false){
+    const days=this.days,query=this.query.trim();
+    this.request(cx,async()=>{
+      const [stats,runs,jobs]=await Promise.all([
+        refresh&&this.stats&&this.statsKey===JSON.stringify([days,query])?this.stats:readRound("stats",String(days),query),
+        readRound("runs").catch(()=>null),readRound("jobs").catch(()=>[])
+      ]);
+      if(this.days===days&&this.query.trim()===query){
+        this.statsKey=JSON.stringify([days,query]);
+        this.stats=jobs.some(j=>["starting","running"].includes(j.state))||runs?.some(r=>r.active)||this.hadLive?null:stats;
+        this.hadLive=runs?.some(r=>r.active);
+      }
+      return {...stats,limited:!runs,list:reviewList(stats,runs||[],query,days,Date.now(),jobs)};
+    });
   }
   archive() {
     const data=this.data??{},rows=data.list??[],t=theme();
-    const metric=(label,n,ink=t.foreground)=>v_flex().flex_1().gap(3).child(muted(label))
-      .child(text(n??"—",20).font_semibold().text_color(ink));
-    return v_flex().flex_1().min_h(0).gap(12)
+    const groups=new Map();
+    for(const row of rows){
+      const key=row.id.toLowerCase();
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(row);
+    }
+    const metric=(label,n,ink=t.foreground)=>line().gap(5).child(muted(label))
+      .child(text(n??"—",13).font_semibold().text_color(ink));
+    return v_flex().flex_1().min_h(0).gap(6)
       .child(line().child(fill().child(this.field())).children([7,30,90,0].map(n=>button("days"+n,n?n+" days":"All time",(_,cx)=>{
         this.days=n;this.loadStats(cx);
       },this.days===n))))
-      .child(line().gap(18).py(8)
-        .child(metric("Review rounds",data.rounds)).child(metric("Targets",data.targets))
+      .child(line().gap(15).py(3).flex_wrap()
+        .child(muted(data.limited?"Main workspace only":"Main workspace").tooltip("These totals cover logged rounds in the main workspace. The list includes linked worktrees."))
+        .child(metric("Rounds",data.rounds)).child(metric("Targets",data.targets))
         .child(metric("Findings",data.findings)).child(metric("Confirmed",data.confirmed,green()))
         .child(metric("Refuted",data.refuted)).child(metric("Runner time",data.minutes==null?"—":Math.floor(data.minutes/60)+"h "+data.minutes%60+"m")))
-      .child(muted(this.busy?"Updating…":"Based on last log activity · "+(data.withFindings??0)+" rounds with structured findings · counts include repeat reviews"))
-      .child(scroll("history-"+this.days).children(rows.map(r=>selectable(r.path,()=>show("detail",r.path,"Plan",{historyOverlay:this.p.overlay}))
-        .child(muted(dayMonth(r.updated)).w(84))
-        .child(text(r.id).w(195).truncate().text_color(t.accent).tooltip(r.id))
-        .child(fill().truncate().child(r.title).tooltip(r.title))
-        .child(text(r.confirmed+" confirmed").w(91).text_right().text_color(r.confirmed?green():t.muted))
-        .child(muted(r.minutes+"m").w(48).text_right()).child(muted(r.status).w(65).text_right()))));
+      .child(tableHead().child(cell("Rounds",52)).child(cell("Updated",73)).child(cell("Target",166))
+        .child(cell("Title or next step")).child(cell("Confirmed",75,true)).child(cell("Time",50,true)).child(cell("Status",115,true)))
+      .when(!rows.length,e=>e.child(muted(this.busy?"Reading reviews…":"No matching reviews.")))
+      .child(scroll("history-"+this.days+"-"+this.query).gap(1).children([...groups].map(([key,rounds])=>{
+        const expanded=this.historyGroup===key;
+        const group=v_flex().flex_none().gap(1);
+        for(const [i,r] of (expanded?rounds:rounds.slice(0,1)).entries()){
+          const label=r.round||r.worktree||r.path;
+          const short=r.id.split("/").pop();
+          const status=({report:"Report saved",stopped:"Stopped",finished:"Finished",failed:"Failed",running:"Running"})[r.status]||r.status;
+          const row=tableRow().py(0);
+          if(!i&&rounds.length>1)row.child(line().id("rounds-"+key).w(52).h(26).gap(4).rounded(4).cursor_pointer()
+            .text_color(t.accent).hover(e=>e.bg(t.hover)).tooltip((expanded?"Collapse":"Show")+" "+rounds.length+" matching rounds")
+            .on_click((_,cx)=>{this.historyGroup=expanded?null:key;cx.notify();})
+            .child(text(expanded?"▾":"▸")).child(text(rounds.length)));
+          else row.child(cell(i||r.job&&!r.round?"":1,52).text_color(t.muted));
+          const editable=r.job&&r.job.reason!=="held"&&["ready","failed","decision"].includes(r.job.state);
+          const open=()=>editable?show("new",null,"Plan",{job:r.job,historyOverlay:this.p.overlay}):
+            r.job&&!r.job.round&&!r.job.plan?.round?null:show("detail",r.path,"Plan",{historyOverlay:this.p.overlay});
+          const hint=[r.title,r.worktree,r.round].filter(Boolean).join(" · ");
+          group.child(row.child(h_flex().id(r.path).min_w(0).flex_1().items_center().gap(8).h(26).rounded(4)
+            .cursor_pointer().hover(e=>e.bg(t.hover)).on_click(open)
+            .child(cell(dayMonth(r.updated),73).text_color(t.muted))
+            .child(cell(i?"↳ "+label:short,166,false,r.id+" · "+label).font_semibold().text_color(i?t.muted:t.accent))
+            .child(cell(r.title===short?"":r.title,null,false,hint))
+            .child(cell(r.job?"":r.confirmed,75,true).text_color(r.confirmed?green():t.muted))
+            .child(cell(r.minutes==null?r.job?"":"—":r.minutes+"m",50,true).text_color(t.muted))
+            .child(cell(status,115,true).when(!!editable,e=>e.font_bold().tooltip(status==="Failed"?"Inspect and retry":"Inspect settings")).text_color(status==="Ready to start"?green():r.active?t.accent:["Needs decision","Stopped","Failed"].includes(status)?t.blocked:t.muted))));
+        }
+        return group;
+      })));
   }
 
-  graph(r) {
-    const t=theme();
-    const graph=h_flex().gap(5).flex_none();
-    const parts=stageGroups(r);
-    for (const [i,[title,kinds]] of parts.entries()) {
-      const stages=r.stages.filter(s=>kinds.includes(s.kind));
-      const count=stages.filter(s=>["done","cached"].includes(s.state)).length;
-      const failed=stages.some(s=>["died","stopped"].includes(s.state));
-      const cached=stages.filter(s=>s.state==="cached").length;
-      const active=this.filter?.title===title || (title==="Plan" && this.page==="Plan");
-      const live=stages.filter(s=>s.state==="running").length;
-      const color=live?t.accent:failed?t.blocked:!stages.length?t.dim:count===stages.length?green():t.accent;
-      const summary=live?[live+" running",count?count+" done":""].filter(Boolean).join(" · "):
-        failed?"Stopped":stages.length?(cached===stages.length?"Cached":count+"/"+stages.length+" done"):
-        title==="Plan"?(r.setup?.tables?.length?"Projection":"Assignments"):drafts(r).length?"Available":"Pending";
-      if(i)graph.child(text("→").text_color(t.dim));
-      graph.child(v_flex().id("node-"+i).flex_1().min_w(0).gap(2).px(8).py(5).rounded(6)
-        .bg(active?t.selected:t.raised).cursor_pointer().hover(s=>s.bg(t.hover))
-        .on_click((_,cx)=>this.openStage(title,r,cx))
-        .child(line().child(div().size(6).rounded_full().bg(color)).child(text(title,12).font_semibold()))
-        .child(div().text_size(11.5).truncate().text_color(live?t.accent:t.muted).child(summary)));
-    }
-    return graph;
-  }
   openStage(title,r,cx,job) {
     const kinds=stageGroups(r).find(([name])=>title===name)?.[1]??[];
-    if(title==="Plan" && !job)return this.select("Plan",cx);
-    if(title==="Draft" && !job) {
+    if(!kinds.length && title==="Plan")return this.select("Plan",cx);
+    if(title==="Design" && !job && r.files.includes("design-comment.md")){
+      this.select("Artifacts",cx);
+      this.readFile("design-comment.md",cx,r);
+      return;
+    }
+    if(title==="Draft" && !job && drafts(r).length) {
       this.select("Artifacts",cx);
       this.filter={title,kinds};
       const files=drafts(r);
-      if(files.length===1)this.readFile(files[0],cx);
+      if(files.length===1)this.readFile(files[0],cx,r);
       return;
     }
     this.select("Workflow",cx);
     this.filter={title,kinds};
-    this.selected=job??null;
+    const jobs=r.stages.filter(s=>kinds.includes(s.kind));
+    this.selected=job??(jobs.length===1?jobs[0].label:null);
   }
 
-  readFile(file,cx) {
+  readFile(file,cx,review=this.data) {
     this.file=file;
     this.body=null;
+    if(review?.documents){
+      this.body=review.documents[file]??"File unavailable";
+      cx.notify();return;
+    }
     cx.spawn(async cx=>{
       let body;
       try {body=await readRound(this.path,file);} catch {body="File unavailable";}
@@ -434,10 +1120,12 @@ export class Dialog {
         .child(muted(label).w(98)).child(fill().child(paragraph(value).text_size(12).line_height("17px"))));
     };
     const judge=s.kind==="judge"?judgeInfo(s,r):null;
-    if(judge?.focus)add("Focus",[judge.focus]);
-    if(!judge && s.name!==s.kind)add("Task",[s.name]);
-    add("Run",[s.harness,s.attempts>1?s.attempts+" attempts":null,
-      Number.isFinite(s.cost)?"$"+s.cost.toFixed(3):null]);
+    if(judge?.source)add("Origin",[judge.source]);
+    if(judge?.role && judge.role!=="Judge")add("Pass",[judge.role]);
+    if(judge?.focus && !["other","second","settle","more"].includes(judge.focus))add("Focus",[judge.focus]);
+
+    add("Run",[s.harness,s.attempts>1?s.attempts+" attempts":null]);
+    if(s.label&&s.label!==s.kind)add("Job",[s.label]);
     const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label.split("@")[0]);
     const files=[...(s.files??[])];
     if(finder){
@@ -446,8 +1134,7 @@ export class Dialog {
       for(const g of r.config.guarantees.filter(g=>ids.includes(g.id)))add(g.id,[g.statement]);
     }
     if(files.length)add("Files",[files.join("\n")]);
-    const usage=[["input_tokens","in"],["output_tokens","out"],["cache_read_input_tokens","cache read"],
-      ["cache_creation_input_tokens","cache written"]].filter(([k])=>Number.isFinite(s[k]))
+    const usage=tokenColumns.filter(([k])=>Number.isFinite(s[k]))
       .map(([k,name])=>s[k].toLocaleString()+" "+name);
     add("Tokens",usage);
     const events=s.events??[];
@@ -474,7 +1161,7 @@ export class Dialog {
       const state=verdict.state||"Unverified";
       box.child(selectable("judge-result-"+f.index,(_,cx)=>{
         this.select("Findings",cx);this.item=f.index;
-      }).py(3).px(0).child(muted("#"+f.index).w(32)).child(text(location(f.file,f.line)).w(180).truncate().font_medium())
+      }).py(3).px(0).child(muted("#"+f.index).w(32)).child(locationLink(text(location(f.file,f.line)).w(180).truncate().font_medium(),this,"verdict-"+f.index,f.file,f.line))
         .child(fill().truncate().child(scanTitle(verdict.summary||f.title)))
         .child(text(state.toLowerCase()).text_color(state==="CONFIRMED"?green():t.muted)).child(muted("›")));
     }
@@ -487,7 +1174,7 @@ export class Dialog {
       box.child(selectable("candidate-"+i,(_,cx)=>{this.candidate=expanded?null:key;cx.notify();})
         .px(2).py(3).when(expanded,e=>e.bg(t.selected))
         .child(muted((expanded?"▾ ":"▸ ")+(i+1)).w(30))
-        .child(text(location(c.file,c.line)).w(180).truncate().font_medium())
+        .child(locationLink(text(location(c.file,c.line)).w(180).truncate().font_medium(),this,"related-"+key,c.file,c.line))
         .child(fill().truncate().child(expanded?[c.file,c.line].filter(Boolean).join(":"):scanTitle(c.summary)))
         .child(muted([c.band,c.finder].filter(Boolean).join(" · ")).max_w(140).truncate()));
       if(!expanded)continue;
@@ -505,209 +1192,468 @@ export class Dialog {
   }
 
   timeline(s,r,t){
-    const track=div().w(152).h(6).flex_none().rounded(3).relative();
-    if(!Number.isFinite(s.from)||!Number.isFinite(s.to))return track.tooltip("No start time recorded");
-    const scale=152/Math.max(1,r.span);
-    const left=Math.min(149,Math.max(0,Math.round(s.from*scale)));
-    const width=Math.min(152-left,Math.max(3,Math.round((s.to-s.from)*scale)));
+    if(!Number.isFinite(s.from)||!Number.isFinite(s.to))return muted("—").w(112).tooltip("No start time recorded");
+    const track=div().w(112).h(6).flex_none().rounded(3).relative();
+    const scale=112/Math.max(1,r.span);
+    const left=Math.min(109,Math.max(0,Math.round(s.from*scale)));
+    const width=Math.min(112-left,Math.max(3,Math.round((s.to-s.from)*scale)));
     const color=s.state==="running"?t.accent:s.state==="done"?green():s.state==="cached"?t.muted:t.blocked;
     return track.bg(t.raised).tooltip([s.started,s.ended||s.state].filter(Boolean).join(" – ")+" UTC")
       .child(div().absolute().left(left).top(0).w(width).h(6).rounded(3).bg(color));
   }
 
+  async loadReview(){
+    const result=await readRound(this.path);
+    if(!result.next)return reviewData(result);
+    const full=await readRound(result.next);
+    closeSource(this);
+    this.path=result.next;
+    this.filter=null;this.selected=null;
+    if(this.page==="Design comment")this.page="Plan";
+    return full;
+  }
+  launchChat(info){
+    const r=this.data;
+    const ref=r.target?r.target.repo+"#"+r.target.number:r.name||r.project;
+    const subject=r.title?.replace(/^(?:fix|feat|chore|refactor|test|docs|perf|ci|build|style)(?:\([^)]*\))?!?:\s*/i,"");
+    const name=subject?ref.split("/").pop()+" · "+subject:ref;
+    const folder=info.folder;
+    const space=local()||spaces().find(s=>!s.machine&&s.folder===folder);
+    const argv=[session(),"start","--id-env","HC_TERMINAL_ID","claude","review-chat",info.key,info.id];
+    if(folder!==root())argv.unshift("/usr/bin/env","WS_ROOT="+folder);
+    if(space)run("tab.new",{space:space.id,folder,name,argv});
+    else run("space.new",{machine:"",folder,tab:name,argv});
+    this.started=true;
+    closeOverlay(this.p.overlay);
+    if(this.p.historyOverlay!=null)closeOverlay(this.p.historyOverlay);
+  }
+  readChat(cx){
+    this.chatPending=true;
+    cx.spawn(async cx=>{
+      try{
+        const result=await readRound("conversation",this.path,...this.chatTerminals());
+        if(this.conversation){
+          if(!result.id||this.conversation.id!==result.id||this.conversation.key!==result.key)throw Error();
+          this.conversation=result;this.chatError=null;
+          if(this.handoff&&["resume","focus"].includes(result.kind)){
+            this.origin=result;this.chatPending=false;
+            return this.findChat(cx,true);
+          }
+        }
+      }catch{this.chatError="Couldn’t refresh the original conversation.";}
+      this.chatPending=false;cx.notify();
+    });
+  }
+  chatTerminals(){
+    return terminals().filter(t=>t.state==="live"&&t.pid&&/^t[a-z0-9]+$/.test(t.address)).map(t=>t.address+":"+t.pid);
+  }
   findChat(cx,open=false){
-    if(!this.path||!local()||this.chatPending)return;
+    if(!this.path||this.chatPending||this.started)return;
+    if(this.path.startsWith("early/")&&!this.data?.roundKey){
+      if(open)this.chatError="Waiting for the review folder to identify this chat.";
+      return;
+    }
     this.chatPending=true;
     cx.notify();
     cx.spawn(async cx=>{
       try{
-        const active=terminals().filter(t=>t.state==="live"&&t.pid&&/^t[a-z0-9]+$/.test(t.address));
-        const info=await readRound("chat",this.path,...active.map(t=>t.address+":"+t.pid));
+        const info=await readRound("chat",this.path,...this.chatTerminals());
         const prev=this.origin;
         this.origin=info;
-        const isOriginal=v=>["resume","focus"].includes(v?.kind);
-        if(open&&(isOriginal(prev)!==isOriginal(info)||prev?.kind==="resume"&&info.kind==="resume"&&prev.id!==info.id)){this.chatError="Session state changed. Check the chat action again.";return;}
-        if(open&&local()&&!this.started){
-          if(info.kind==="focus"){
-            if(panes().some(p=>p.terminal===info.terminal)){
-              run("agent.focus",{terminal:info.terminal});
-              setShared("workspace.focusChat",{address:info.terminal,until:Date.now()+2600});
-            }else run("terminal.peek",{terminal:info.terminal});
-          }else{
-            const r=this.data;
-            run("tab.new",{space:local().id,folder:root(),name:r.target?r.target.repo+"#"+r.target.number:r.project,
-              argv:[session(),"start","--id-env","HC_TERMINAL_ID","claude","review-chat",this.path,info.id||"context"]});
+        this.chatError=null;
+        if(!open)return;
+        if(prev && (prev.id!==info.id||prev.key!==info.key)){
+          this.post=null;this.chatError="Session changed. Check the chat action again.";return;
+        }
+        if(info.kind==="external"){
+          const conversation=await readRound("conversation",this.path,...this.chatTerminals());
+          if(!info.id||info.id!==conversation.id||info.key!==conversation.key)throw Error();
+          this.conversation=conversation;
+          this.handoff=true;
+          return;
+        }
+        if(!info.id||!["focus","resume"].includes(info.kind)){
+          this.post=null;this.chatError="No unique original conversation found.";return;
+        }
+        if(this.post){
+          const {file,ai,body}=this.post;
+          const current=this.path.startsWith("early/")?(await readRound(this.path)).documents?.[file]:await readRound(this.path,file);
+          this.post=null;
+          if(current!==body){
+            this.handoff=false;this.chatError="Draft changed. Reopen the comment and check it again.";return;
           }
+          setShared("workspace.preparePost",{id:info.id,address:info.terminal,key:info.key,file,ai,until:Date.now()+60000});
+        }
+        if(info.kind==="focus"){
+          const all=panes(),target=all.find(p=>p.terminal===info.terminal);
+          if(target){
+            const zoom=all.find(p=>p.tab===target.tab&&p.zoomed&&p.pane!==target.pane);
+            if(zoom)run("pane.zoom",{pane:zoom.pane});
+            run("pane.focus",{pane:target.pane});
+            const views=shared("workspace.tabViews");
+            if(views?.[target.tab]==="main")setShared("workspace.tabViews",{...views,[target.tab]:"chat"});
+            setShared("workspace.focusChat",{address:info.terminal,until:Date.now()+2600});
+          }else run("terminal.peek",{terminal:info.terminal});
           this.started=true;
           closeOverlay(this.p.overlay);
-        }
+          if(this.p.historyOverlay!=null)closeOverlay(this.p.historyOverlay);
+        }else this.launchChat(info);
       }catch(e){this.origin={kind:"retry"};this.chatError="Could not check the original conversation.";}
       finally{this.chatPending=false;cx.notify();}
     });
   }
   chatButton(){
     const kind=this.origin?.kind;
-    const label={retry:"Retry chat lookup",focus:"Open chat",resume:"Resume chat",context:"New chat with review",external:"New chat with review"}[kind]||"Finding chat…";
+    const label={retry:"Retry chat lookup",focus:"Open chat",resume:"Resume chat",context:"Check chat",external:"Continue in Herdr"}[kind]||"Finding chat…";
     return button("review-chat",label,(_,cx)=>this.findChat(cx,kind!=="retry"),false,this.chatPending||!kind)
-      .tooltip(this.chatError||(kind==="external"?"Original chat is running outside this workspace":kind==="context"?"No unique session match. Open a fresh chat with the review path.":"Return to the original Claude conversation"));
+      .tooltip(kind==="external"?"Resume here when the other app releases this conversation":"Return to the original Claude conversation");
+  }
+  chatView(r,t){
+    const {messages,kind}=this.conversation;
+    const out=scroll("original-chat").gap(10);
+    if(!messages.length)out.child(muted("No recent messages recorded yet."));
+    for(const [role,message] of [...messages].reverse()){
+      const user=role==="user";
+      out.child(v_flex().gap(4).flex_none().p(10).rounded(9).when(user,e=>e.bg(t.raised))
+        .child(text(user?"You":"Claude",12).font_semibold()).child(paragraph(message)));
+    }
+    return v_flex().flex_1().min_h(0).gap(8)
+      .child(line().child(text(r.name||(r.target?r.target.repo+"#"+r.target.number:r.project),14).font_semibold())
+        .child(muted(kind==="external"?"Close this conversation in its other app to continue here.":"Session available")))
+      .child(muted("Recent messages · Newest first"))
+      .child(out);
+  }
+  postButtons(file,body){
+    const box=line().gap(5);
+    if(!draftFile(file)||!body||body==="File unavailable")return box;
+    if(/^Posted:\s*https?:/mi.test(body))return box.child(muted("Already posted"));
+    const prepare=(ai,cx)=>{
+      this.post={file,ai,body};
+      this.findChat(cx,true);
+    };
+    return box.child(muted("Post comment"))
+      .child(button("post-normal","Normal",(_,cx)=>prepare(false,cx),false,this.chatPending))
+      .child(button("post-ai","AI",(_,cx)=>prepare(true,cx),false,this.chatPending))
+      .child(muted("Send in chat"));
+  }
+  planDocuments(r,content,t){
+    const plan=r.documents["plan.md"];
+    let value=r.status==="Needs decision"?
+      plan?.replace(/^\*\*Design: [^*\n]*on hold until you decide\.\*\*\s*/i,""):plan;
+
+    const comment=r.documents["design-comment.md"];
+    if(comment){
+      const verdict=/^Verdict:\s*(.+)$/mi.exec(comment)?.[1];
+      const decision=/^(REQUEST CHANGES|APPROVE|COMMENT)\b[,.: ]*/i.exec(verdict||"");
+      const ink=decision?.[1].toUpperCase()==="REQUEST CHANGES"?t.blocked:decision?.[1].toUpperCase()==="APPROVE"?green():t.accent;
+      content.child(line().bg(t.raised).px(9).py(7)
+        .border_l(3).border_color(ink)
+        .child(text(decision?"Design review draft · "+decision[1]:"Design review draft",13).font_bold().text_color(ink))
+        .child(fill().child(paragraph((decision?verdict.slice(decision[0].length):verdict)||"Comment ready"))));
+    }
+    const choice=r.status==="Needs decision"&&decisionChoices(value);
+    if(choice){
+      const {options,question,context,rest,heading,facts}=choice;
+      const actions=options.some(o=>o.action);
+      const id="choices-"+this.path;
+      if(this.wide)content.child(tableHead().gap(14)
+        .child(cell("Approach",285)).child(cell("Effect"))
+        .when(actions,e=>e.child(cell("Next step",205))));
+      for(const o of options){
+        const key=id+"-"+o.id;
+        const label=v_flex().flex_1().min_w(0).gap(2)
+          .child(o.title.includes("\x60")?prose(key+"-title","**"+o.title+"**",t):paragraph(o.title).font_bold().text_size(14))
+          .when(o.pick,e=>e.child(text("Planner’s pick",12).font_semibold().text_color(t.accent)))
+          .when(o.preference,e=>e.child(paragraph("Your note · "+o.preference).text_size(12).font_semibold().text_color(t.accent)));
+        const name=h_flex().gap(8).items_start().when(this.wide,e=>e.w(285).flex_none())
+          .child(text(o.id,13).w(19).font_bold().text_color(t.muted)).child(label)
+          .when(!!o.notes,e=>e.id(key).cursor_pointer().tooltip(this.closedDetails?.has(key)?"Show evidence":"Hide evidence")
+            .on_click((_,cx)=>{
+              this.closedDetails??=new Set();
+              if(this.closedDetails.has(key))this.closedDetails.delete(key);else this.closedDetails.add(key);
+              cx.notify();
+            }).child(text(this.closedDetails?.has(key)?"▸":"▾",13).text_color(t.accent)));
+        const row=(this.wide?h_flex().items_start().gap(14):v_flex().gap(3))
+          .w_full().flex_none().px(7).py(3).child(name);
+        if(o.effect||o.notes||this.wide){
+          const effect=prose(key,o.effect,t,this);
+          row.child(this.wide?fill().child(effect):effect);
+        }
+        if(o.action)row.child(div().when(this.wide,e=>e.w(205).flex_none())
+          .child(paragraph(o.action).font_semibold()));
+        if(o!==options[0])content.child(separator());
+        content.child(row);
+        if(o.notes&&!this.closedDetails?.has(key))planFacts(this,content,key+"-proof",o.notes,t);
+      }
+      if(!actions)content.child(paragraph(question).font_semibold());
+      if(facts){
+        content.child(separator()).child(tableHead().child(cell(heading)));
+        for(const [i,fact] of facts.entries()){
+          const key=id+"-fact-"+i;
+          const row=(this.wide?h_flex().gap(14).items_start():v_flex().gap(2)).w_full().flex_none().py(1);
+          row.child(planDisclosure(this,key,fact.label,t).when(this.wide,e=>e.w(292)));
+          if(!this.closedDetails?.has(key)){
+            const proof=documentView(this,key,fact.body,t);
+            row.child(this.wide?fill().child(proof):proof.pl(22));
+          }
+          if(i)content.child(separator());
+          content.child(row);
+        }
+      }
+      const history=context?.replace(/\boption (\d+)\b/gi,(ref,n)=>{
+        const o=options.find(o=>o.id===n);
+        return o?"“"+o.title+"”":ref;
+      });
+      const details=[rest,history].filter(Boolean).join("\n\n");
+      if(details){
+        const key="reason-"+this.path;
+        content.child(separator()).child(planDisclosure(this,key,"Background",t));
+        if(!this.closedDetails?.has(key))content.child(documentView(this,key,details,t).pl(23));
+      }
+      return;
+    }
+
+    if(plan)content.child(documentView(this,"plan-"+this.path,value,t));
+    else content.child(muted(r.active?"Waiting for the plan…":"No plan recorded."));
   }
   detail() {
     const r=this.data,t=theme();
     if(!r) return muted(this.error?"":"Reading review…");
-    const c=r.config;
-    if(this.page==="Findings"&&this.item!=null){
-      const f=r.findings.find(x=>x.index===this.item);
-      if(f)return reading(r,f,(_,cx)=>{this.item=null;cx.notify();},this);
-    }
-    const panel=v_flex().flex_1().min_h(0).gap(6)
+    if(this.conversation)return this.chatView(r,t);
+    this.wide=this.widePanel&&!this.source;
+    const panel=v_flex().id("review-details").flex_1().min_h(0).gap(4)
+      .on_size_change(({width},cx)=>{
+        const wide=width/(settings().zoom||1)>=905;
+        if(wide!==this.widePanel){this.widePanel=wide;cx.notify();}
+      })
       .child(line().child(text(r.target?r.target.repo+"#"+r.target.number:r.project,14).text_color(t.accent)
           .when(!!r.target,e=>e.id("open-pr").cursor_pointer().hover(s=>s.underline())
             .on_click((_,cx)=>cx.open_url("https://github.com/"+r.target.repo+"/pull/"+r.target.number))))
-        .child(muted(r.round)).child(fill())
+        .when(!!r.round,e=>e.child(muted(r.round))).child(fill())
         .when(!!r.recordedUSD,e=>e.child(muted("$"+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":" recorded")).tooltip(r.recordedUSD.priced+" of "+r.recordedUSD.total+" calls reported cost · excludes cached calls")))
-        .child(text(r.status==="report"?"Report saved":r.status,13).font_semibold()).child(muted(r.span+" min in runner")))
-      .child(div().text_size(17).font_semibold().truncate().child(r.title))
-      .child(this.graph(r))
-      .child(line().child(muted(r.candidates+" candidate "+(r.candidates===1?"file":"files")+" · "+r.verdicts+" verdict "+(r.verdicts===1?"file":"files")))
-        .children(Object.entries(r.totals).map(([k,n])=>text(n+" "+k).text_color(k==="confirmed"?green():t.muted))))
+        .child(text(r.status==="Needs decision"?"On hold for your decision":r.status==="report"?"Report saved":r.status,13)
+        .font_bold().text_color(["Needs decision","failed","stopped"].includes(r.status)?t.blocked:
+          r.active||r.status==="running"?t.accent:r.status==="report"?green():t.foreground)
+        .tooltip(r.detail||r.status))
+        .when(Number.isFinite(r.span),e=>e.child(muted(r.span+" min in runner"))))
+      .child(workflow(r,(title,cx)=>this.openStage(title,r,cx),this))
       .when(!!r.failure,e=>e.child(text(r.failure).text_color(t.blocked)))
-      .child(line().gap(4).border_b(1).border_color(t.border).children(sections.map((name,i)=>
+      .child(line().gap(4).border_b(1).border_color(t.border).children(visibleSections(r).map((name,i)=>
         h_flex().id("section-"+name).h(29).items_center().px(7).gap(4).cursor_pointer()
-          .hover(s=>s.bg(t.hover)).text_color(this.page===name?t.foreground:t.muted)
-          .when(this.page===name,e=>e.border_b(2).border_color(t.accent))
-          .on_click((_,cx)=>this.select(name,cx))
-          .child(muted(String(i+1))).child(text(name==="Findings"?"Findings "+r.findings.length:name==="Bounds"?"Bounds "+(r.bounds?.length??0):name==="Workflow"?"Timeline":name))
+          .tooltip(name==="Workflow"&&this.filter?"Show all stages":name==="Findings"&&this.item!=null?"Back to findings":
+            name==="Artifacts"&&this.file?"All files":"Shortcut "+(i+1))
+          .hover(s=>s.bg(t.hover)).text_color(this.page===name?t.accent:t.muted)
+          .when(this.page===name,e=>e.font_bold().border_b(2).border_color(t.accent))
+          .on_click((_,cx)=>{
+            if(name==="Findings"&&this.page===name&&this.item!=null){closeSource(this);this.item=null;cx.notify();}
+            else this.select(name,cx);
+          })
+          .child(muted(String(i+1))).child(text(name==="Plan"?"Overview":name==="Workflow"?"Timeline":
+              name==="Findings"?"Findings "+r.findings.length:name==="Bounds"?"Bounds "+(r.bounds?.length??0):name))
       )));
-    const content=scroll("body-"+this.page+"-"+(this.filter?.title??"all"));
-    if(this.page==="Plan")overview(r,content,this);
-    else if(this.page==="Bounds")bounds(r,content);
+    if(this.page==="Findings"&&this.item!=null){
+      const f=r.findings.find(x=>x.index===this.item);
+      if(f)return panel.child(withSource(this,reading(r,f,this),t));
+    }
+    const content=scroll("body-"+this.page+"-"+(this.file||this.filter?.title||this.state||"all")).gap(this.page==="Bounds"?1:3);
+    if(this.page==="Plan")overviewHeader(r,content);
+    if(this.page==="Plan"&&r.documents)this.planDocuments(r,content,t);
+    else if(this.page==="Plan")overview(r,content,this);
+    else if(this.page==="Bounds")bounds(r,content,this);
     else if(this.page==="Workflow") {
+      const context=[r.worktree?"Worktree · "+r.worktree:"",r.session?(r.agent||"Session")+" · "+r.session:"",
+        r.workers?"Workers · "+r.workers:"",r.detail].filter(Boolean);
+      if(context.length)content.child(paragraph(context.join("    ·    ")).text_color(t.muted));
+      if(!r.stages.some(s=>!this.filter||this.filter.kinds.includes(s.kind))){
+        content.child(muted((this.filter?.title||"Review")+" · No run recorded yet."));
+        return panel.child(content);
+      }
       const counts=r.stages.some(s=>s.kind==="judge" && (!this.filter || this.filter.kinds.includes(s.kind)));
-      content.child(line().px(6)
-        .child(this.filter?div().id("all-stages").w(85).text_color(t.accent).cursor_pointer().hover(s=>s.underline())
-          .on_click((_,cx)=>this.select("Workflow",cx)).child("‹ All stages"):muted("Stage").w(85))
-        .child(fill().child(muted(this.filter?.title==="Judge"?"Review scope":"Subagent task")))
-        .when(counts,e=>e.child(muted("Done / total").w(96).text_center()))
-        .child(muted("Model and effort").w(160)).child(muted("Timeline").w(152)).child(muted("Elapsed").w(70).text_right()).child(muted("Status").w(66).text_right()));
-      const ordered=[...r.stages.entries()].sort((a,b)=>Number(b[1].state==="running")-Number(a[1].state==="running"));
-      if(this.p.job===this.selected && this.selected)ordered.sort((a,b)=>Number(b[1].label===this.selected)-Number(a[1].label===this.selected));
+      const wide=this.wide,showStage=!this.filter;
+      const showStatus=r.stages.some(s=>s.state!=="done"&&(!this.filter||this.filter.kinds.includes(s.kind)));
+      const head=tableHead()
+        .when(showStage,e=>e.child(cell("Stage",72)))
+        .child(fill().pl(15).child(text(this.filter?.title==="Judge"?"Files":"Task")))
+        .when(counts&&wide,e=>e.child(cell("Judged",54,true)))
+        .when(wide,e=>e.child(cell("Model · effort",148)).child(cell(r.documents?"Saved":"Timeline",112)));
+      for(const [field,label,width] of [...tokenColumns,["cost","Cost",51],["elapsed_ms","Elapsed",71]]){
+        const name=field==="input_tokens"?"Tokens in":label;
+        const active=this.order===field;
+        head.child(cell(name+(active?(this.ascending?" ↑":" ↓"):""),width,true,
+          "Sort by "+label.toLowerCase()+(field.includes("tokens")?" tokens":""))
+          .id("sort-"+field).cursor_pointer().hover(e=>e.text_color(t.accent))
+          .on_click((_,cx)=>{
+            if(!active){this.order=field;this.ascending=false;}
+            else if(!this.ascending)this.ascending=true;
+            else this.order=null;
+            cx.notify();
+          }));
+      }
+      content.child(head.when(showStatus,e=>e.child(cell("Status",60,true))));
+      const ordered=[...r.stages.entries()].sort(([,a],[,b])=>{
+        if(!this.order)return Number(b.state==="running")-Number(a.state==="running");
+        const value=s=>s[this.order]??(this.order==="elapsed_ms"&&s.minutes!=null?s.minutes*60000:null);
+        const x=value(a),y=value(b);
+        if(x==null||y==null)return Number(x==null)-Number(y==null);
+        return this.ascending?x-y:y-x;
+      });
+      if(!this.order && this.p.job===this.selected && this.selected)ordered.sort((a,b)=>Number(b[1].label===this.selected)-Number(a[1].label===this.selected));
       for(const [i,s] of ordered) {
         if (this.filter && !this.filter.kinds.includes(s.kind)) continue;
         const judge=s.kind==="judge"?judgeInfo(s,r):null;
-        const row=selectable("stage-"+i,(_,cx)=>{this.candidate=null;this.selected=this.selected===s.label?null:s.label;cx.notify();}).py(4).px(6);
-        row.when(s.state==="running",e=>e.bg(t.selected)).child(text((this.selected===s.label?"▾ ":"▸ ")+(judge?.role??s.kind),12).w(85).truncate().font_medium())
-          .child(v_flex().flex_1().min_w(0).child(div().truncate().child(judge?.scope??s.name).tooltip(s.label))
-            .when(!!judge?.current && !this.error,e=>e.child(div().text_size(11.5).text_color(t.accent).truncate().child("Now "+judge.current)))
-            .when(!!judge?.topic && !judge.current && s.state!=="running" && this.selected!==s.label,e=>e.child(div().text_size(11.5).text_color(t.muted).truncate()
-              .child((judge.linked.length?"":"Related · ")+scanTitle(judge.topic)))))
-          .when(counts,e=>e.child(text(judge?.count??"",13).w(96).text_center().font_semibold()
-            .text_color(judge && s.state==="running"?t.accent:t.foreground)))
-          .child(muted([s.model||"Unrecorded",s.effort].filter(Boolean).join(" · ")).w(160).truncate().tooltip([s.model,s.effort].filter(Boolean).join(" · "))).child(this.timeline(s,r,t)).child(text(elapsed(s)).w(70).text_right())
-          .child(text(s.state).w(66).text_right().text_color(["stopped","died"].includes(s.state)?t.blocked:s.state==="running"?t.accent:s.state==="done"?green():t.muted));
+        const [status,ink]=jobStatus(s.state,t,this.error);
+        const row=dataRow("stage-"+i,(_,cx)=>{this.candidate=null;this.selected=this.selected===s.label?null:s.label;cx.notify();});
+        const indices=judge?.linked.map(({f})=>"#"+f.index).join(", ");
+        const task=judge?judge.scope+(indices&&!this.filter?" · "+indices:""):taskName(s,r);
+        const model=[s.model||"Unrecorded",s.effort].filter(Boolean).join(" · ");
+        const taskBox=v_flex().flex_1().min_w(0).child(cell(task||"Details",null,false,[task,s.label].filter(Boolean).join(" · ")).font_semibold());
+        if(!wide)taskBox.child(muted(model).truncate());
+        if(judge?.current&&!this.error)taskBox.child(muted("Now "+judge.current).truncate().text_color(t.accent));
+        else if(this.filter&&judge?.topic&&this.selected!==s.label)taskBox.child(muted((judge.linked.length?"":"Related · ")+scanTitle(judge.topic)).truncate());
+        row.when(status==="Running"||this.selected===s.label,e=>e.bg(t.selected))
+          .when(showStage,e=>e.child(cell(stageTitle(s.kind),72)))
+          .child(text(this.selected===s.label?"▾":"▸").text_color(t.accent)).child(taskBox)
+          .when(counts&&wide,e=>e.child(cell(judge?.count.replace(" judged","")??"",54,true,judge?.workload)))
+          .when(wide,e=>e.child(cell(model,148).text_color(t.muted)).child(r.documents?cell(s.saved?stamp(s.saved):"—",112):this.timeline(s,r,t)))
+          .children(tokenColumns.map(([field,label,width])=>cell(tokens(s[field]),width,true,tokenTip(label,s[field]))
+            .when(Number.isFinite(s[field]),e=>e.font_semibold())))
+          .child(cell(Number.isFinite(s.cost)?"$"+s.cost.toFixed(2):"—",51,true))
+          .child(cell(this.error&&s.state==="running"?"—":elapsed(s),71,true))
+          .when(showStatus,e=>e.child(cell(s.state==="done"?"":status,60,true,status).text_color(ink).font_semibold()));
         content.child(row);
         if(this.selected===s.label)content.child(this.jobDetails(s,r,t));
       }
 
     } else if(this.page==="Findings") {
-      const filters=["All",...new Set(r.findings.map(f=>f.state))];
-      content.child(line().children(filters.map(k=>button("filter-"+k,k==="All"?"All":k.toLowerCase(),(_,cx)=>{
-        this.state=k;this.item=null;cx.notify();
-      },(this.state??"All")===k))));
-      if(!r.findings.length)content.child(muted("No structured verdicts. See Artifacts for the original report."));
-      for(const f of r.findings) {
-        if(this.state && this.state!=="All" && this.state!==f.state)continue;
-        const open=this.item===f.index;
-        const judges=[...new Set(f.judges.map(j=>j.model||j.batch))].join(", ");
-        content.child(selectable("finding-"+f.index,(_,cx)=>{this.item=open?null:f.index;cx.notify();})
-          .when(open,e=>e.bg(t.selected))
-          .child(text((open?"▾ ":"▸ ")+"#"+f.index).w(48))
-          .child(v_flex().flex_1().min_w(0).gap(4)
-            .child(div().text_size(13).font_medium().truncate().child(String(f.title)))
-            .child(div().truncate().text_color(t.muted).child([f.file,f.line].filter(Boolean).join(":")+"   ·   "+(judges||"Judge unrecorded"))))
-          .child(muted(f.band||"")).child(text(String(f.state).toLowerCase()).text_color(f.state==="CONFIRMED"?green():t.muted)));
-      }
-    } else if(this.page==="Configuration") {
-      content.child(heading("Requested configuration"));
-      if(c.words||c.command) content.child(text(c.words||c.command));
-      content.child(muted(c.settings.map(x=>x.key+" "+x.value).join("   ·   ")));
-      for(const [name,items] of Object.entries({"Planned models":c.planned,Crew:c.crews,Bundles:c.bundles,Finders:c.finders,Guarantees:c.guarantees})) {
-        if(!items.length) continue;
-        content.child(heading(name));
-        for(const item of items) content.child(muted(Object.entries({...item,...item.run}).filter(([k,v])=>k!=="run"&&v!=null&&String(v)!=="").map(([k,v])=>k+" "+v).join("  ·  ")));
-      }
-    } else if(this.file) {
-      content.child(line().child(button("back","All files",(_,cx)=>{this.select("Artifacts",cx);})).child(text(this.file)));
-      content.child(text(this.body??"Reading…",13));
-    } else {
-
-      if(this.filter?.title==="Draft"){
-        const files=drafts(r);
-        content.child(line().child(heading("Draft")).child(fill())
-          .child(button("all-files","All files",(_,cx)=>this.select("Artifacts",cx))));
-        if(!files.length)content.child(muted("No draft written yet."));
-        for(const f of files)content.child(selectable(f,(_,cx)=>this.readFile(f,cx)).child(text(f,13)));
-        for(const s of r.stages.filter(s=>this.filter.kinds.includes(s.kind)))
-          content.child(muted([s.model,s.effort,s.state,s.note].filter(Boolean).join(" · ")));
-        if(r.last)content.child(muted(r.last));
+      if(r.documents){
+        content.child(muted("No candidate judging recorded yet."));
         return panel.child(content);
       }
-      if(!r.files.length) content.child(muted("No Markdown files written yet."));
-      for(const f of r.files) content.child(selectable(f,(_,cx)=>this.readFile(f,cx)).child(text(f,13)));
-      if(r.last) content.child(heading("Last runner event")).child(muted(r.last));
+      const findings=orderedFindings(r.findings);
+      if(findings.length)content.child(outcomes(r,this));
+      if(!r.findings.length)content.child(muted("No structured verdicts. See Artifacts for the original report."));
+      if(findings.length)content.child(tableHead().child(cell("#",42)).child(cell("Finding"))
+        .when(this.wide,e=>e.child(cell("Location",170))).child(cell("Severity",91)).child(cell("Verdict",84)));
+      for(const f of findings) {
+        if(this.state && this.state!=="All" && this.state!==f.state)continue;
+        const full=[f.file,f.line].filter(Boolean).join(":");
+        const ink=f.state==="CONFIRMED"?green():f.state==="REFUTED"?t.muted:t.accent;
+        content.child(dataRow("finding-"+f.index,(_,cx)=>{closeSource(this);this.item=f.index;cx.notify();})
+          .child(cell("›  "+f.index,42).font_bold().text_color(t.accent))
+          .child(this.wide?cell(f.title).text_size(13):v_flex().flex_1().min_w(0)
+            .child(paragraph(f.title).text_size(13))
+            .when(!!full,e=>e.child(locationLink(paragraph(full).text_size(12),this,"file-"+f.index,f.file,f.line))))
+          .when(this.wide,e=>e.child(locationLink(cell(full.split("/").pop(),170,false,full),this,"file-"+f.index,f.file,f.line)))
+          .child(cell(f.band||"—",91).when(/critical|warning/i.test(f.band),e=>e.font_bold()))
+          .child(cell(f.state.toLowerCase(),84).text_color(ink).font_semibold()));
+      }
+    } else if(this.page==="Configuration") {
+      configuration(r,content,this);
+    } else if(this.file) {
+      content.child(line().child(text(this.file).font_semibold())
+        .child(fill()).child(this.postButtons(this.file,this.body)));
+      let body=this.body;
+      if(draftFile(this.file)&&body){
+        const draft=draftParts(body);
+        if(draft){
+          const raw=this.original===this.file;
+          content.child(line().child(fill().child(prose("verdict-"+this.file,draft.verdict,t)))
+            .child(button("original",raw?"Formatted":"Original",(_,cx)=>{this.original=raw?null:this.file;cx.notify();})));
+          body=draft.body;
+          if(raw){content.child(paragraph(this.body));return panel.child(content);}
+        }
+      }
+      content.child(this.file.endsWith(".md")&&body?documentView(this,"artifact-"+this.file,body,t):text(body??"Reading…",14));
+    } else {
+
+      const onlyDrafts=this.filter?.title==="Draft";
+      const files=[...new Set(onlyDrafts?drafts(r):r.files)];
+      const names=new Map([["report.md","Report"],["design-comment.md","Design review draft"],
+        ["../overview.md","overview.md"]]);
+      const rank=f=>f==="report.md"?0:draftFile(f)?1:2;
+      const links=line().w_full().gap(5).flex_wrap();
+      const oneDraft=files.filter(draftFile).length===1;
+      for(const f of files.sort((a,b)=>rank(a)-rank(b))){
+        const label=names.get(f)??(oneDraft&&draftFile(f)?"Review draft":f);
+        links.child(selectable(f,(_,cx)=>this.readFile(f,cx)).py(4).bg(t.raised)
+          .tooltip(f).text_color(t.accent).child(text(label,13).when(rank(f)<2,e=>e.font_bold())));
+      }
+      if(files.length)content.child(links);
+      else content.child(muted("No Markdown files written yet."));
+      if(!onlyDrafts&&!r.documents){
+        const counts=[["candidate",r.candidates],["verdict",r.verdicts]].filter(([,n])=>n>0)
+          .map(([name,n])=>n+" "+name+" file"+(n===1?"":"s"));
+        const info=line().gap(12).flex_wrap();
+        if(counts.length)info.child(muted(counts.join(" · ")));
+        if(r.last)info.child(selectable("last-event",(_,cx)=>{this.lastOpen=!this.lastOpen;cx.notify();}).py(3)
+          .child(muted((this.lastOpen?"▾ ":"▸ ")+"Last runner event")));
+        if(counts.length||r.last)content.child(info);
+        if(r.last&&this.lastOpen)content.child(paragraph(r.last));
+      }
+
     }
-    return panel.child(content);
+    return panel.child(withSource(this,content,t));
   }
 
   dockReview(){
     if(!this.path)return;
-    openProgress({path:this.path});
+    openProgress(this.path.startsWith("early/")?{run:this.path.slice(6),refs:[this.data.name]}:{path:this.path});
     closeOverlay(this.p.overlay);
     if(this.p.historyOverlay!=null)closeOverlay(this.p.historyOverlay);
   }
   select(name,cx){
+    closeSource(this);
     this.page=name;this.candidate=null;this.item=null;this.filter=null;this.file=null;this.tableKey=null;this.selected=null;this.state=null;cx.notify();
   }
   key(e,cx){
     if(e.modifiers.control||e.modifiers.alt||e.modifiers.platform)return;
     const k=e.key;
-    if(this.p.screen!=="detail")return;
-    if(k==="escape"&&this.item)this.item=null;
+    if(this.p.screen!=="detail"||this.conversation)return;
+    const pages=visibleSections(this.data);
+    if(k==="escape"&&this.source)closeSource(this);
+    else if(k==="escape"&&this.item!=null)this.item=null;
     else if(k==="escape")return;
-    else if(/^[1-6]$/.test(k))this.select(sections[Number(k)-1],cx);
-    else if(k==="left"||k==="right")this.select(sections[(sections.indexOf(this.page)+(k==="right"?1:5))%6],cx);
+    else if(/^[1-6]$/.test(k)&&pages[Number(k)-1])this.select(pages[Number(k)-1],cx);
+    else if(k==="left"||k==="right")this.select(pages[(pages.indexOf(this.page)+(k==="right"?1:pages.length-1))%pages.length],cx);
     else if(this.page==="Findings"&&["enter","up","down"].includes(k)){
-      const list=this.data?.findings?.filter(f=>!this.state||this.state==="All"||this.state===f.state)??[];
+      const list=orderedFindings(this.data?.findings??[]).filter(f=>!this.state||this.state==="All"||this.state===f.state);
       if(!list.length)return;
       const at=list.findIndex(f=>f.index===this.item);
+      closeSource(this);
       this.item=list[at<0?0:(at+(k==="up"?-1:1)+list.length)%list.length].index;
     }else return;
     cx.stop_propagation();cx.notify();
   }
   shortcut(mode,cx){
-    if(this.p.screen!=="new"||!local()||this.voice||this.started)return;
+    if(this.p.screen!=="new"||!canReview()||this.voice||this.started)return;
     const query=this.input.value().trim();
     if(!query||query.length>4000)return;
     this.query=query;
     const ref=target(query);
-    cx.stop_propagation();this.start(mode,ref,!ref);
+    cx.stop_propagation();this.start(mode,ref,!ref,cx);
   }
   render() {
     const t=theme(),page=this.p.screen;
-    return v_flex().id("dialog-body").track_focus(this.handle).on_key_down((e,cx)=>this.key(e,cx))
+    return v_flex().id("dialog-body").when(!!uiFont,e=>e.font_family(uiFont)).track_focus(this.handle).on_key_down((e,cx)=>this.key(e,cx))
       .when(page==="new",e=>e.key_context("ReviewComposer").on_action("ws_run",(_,cx)=>this.shortcut("review",cx)).on_action("ws_plan",(_,cx)=>this.shortcut("plan",cx)))
       .w_full().min_h(0).when(["detail","archive","new"].includes(page),e=>e.h_full())
-      .p(page==="detail"?13:page==="new"?16:20).gap(page==="detail"?7:page==="new"?9:14).bg(t.popover).text_color(t.foreground).text_size(12.5)
-      .child(line().child(text(titles[page],17).font_semibold()).child(fill())
-        .when(page==="detail"&&!!this.data&&!!local(),e=>e.child(this.chatButton()))
-        .when(page==="detail"&&!!this.path&&shared("layout")==="agent-workspace-plus",e=>e.child(
+      .p(page==="detail"?10:page==="new"?16:13).gap(page==="detail"?4:page==="new"?9:8).bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .child(line().child(page==="detail"&&!this.conversation&&this.data?
+        fill().truncate().font_bold().text_size(16).child(this.data.title).tooltip(this.data.title):
+        text(this.conversation?"Claude Code":this.p.job?"Review settings":titles[page],17).font_semibold()).when(page!=="detail"||!!this.conversation||!this.data,e=>e.child(fill()))
+        .when(!!this.conversation,e=>e.child(muted(this.handoff?"Waiting to resume this chat…":""))
+          .child(button("back","Back to review",(_,cx)=>{this.conversation=null;this.post=null;this.origin=null;this.handoff=false;this.autoChat=false;cx.notify();})))
+        .when(page==="detail"&&!this.conversation&&!!this.data&&(!this.data.documents||!!this.data.roundKey),e=>e.child(this.chatButton()))
+        .when(page==="detail"&&!this.conversation&&!!this.data&&shared("layout")==="agent-workspace-plus",e=>e.child(
           div().id("dock-review").text_color(t.accent).cursor_pointer().px(5).py(4).hover(s=>s.underline())
             .on_click(()=>this.dockReview()).child("Show on right")))
-        .when(page==="detail",e=>e.child(muted(this.page==="Findings"?"↑ ↓  Read findings    ·    4  All findings":"1–6  Sections    ·    ← →  Navigate")))
+        .when(page==="detail"&&!this.conversation,e=>e.child(muted(this.page==="Findings"?"↑ ↓  Read":"← →").tooltip("1–"+visibleSections(this.data).length+"  Sections    ·    ← →  Navigate")))
         .when(page==="new",e=>e.child(this.editor.tabs(button,line)))
         .when(page==="archive",e=>e.child(button("new","New review",()=>show("new"),true)))
-        .child(button("close","Close",()=>closeOverlay(this.p.overlay))))
+        .child(button("close",this.p.historyOverlay!=null?"Back to reviews":"Close",()=>closeOverlay(this.p.overlay))))
+      .when(!!this.chatError,e=>e.child(text(this.chatError).text_color(t.blocked)))
       .when(!!this.error,e=>e.child(text(this.error).text_color(t.blocked)))
-      .when(!local()&&page==="new",e=>e.child(muted("Select the local agent-workspace space first.")))
+      .when(!canReview()&&page==="new",e=>e.child(muted("Select a local workspace to start a review.")))
       .child(this[page==="new"?"launch":page]());
   }
 }

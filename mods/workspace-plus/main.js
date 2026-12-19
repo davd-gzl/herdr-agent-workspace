@@ -3,9 +3,9 @@ import {ReviewPanel} from "./review-panel.js";
 import {openProgress,pendingReviews,phase} from "./progress.js";
 import {Start, initialFolder, standalone} from "./start.js";
 import {Chat} from "./chat.js";
-import {followTab, mode, toggle, header} from "./split.js";
+import {canToggle, followTab, mode, toggle, header} from "./split.js";
 import {Permissions,openPermissions} from "./permissions.js";
-import { Dialog, show } from "./dialog.js";
+import { Dialog, show, uiFont } from "./dialog.js";
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, checking, exec, focused, panes, openOverlay, home, layout, nextCommand, notify, props, run, settings, setShared, shared, spaces, theme } from "herdr";
@@ -20,6 +20,18 @@ function node(id, root=layout()) {
     const hit = node(id, c);
     if (hit) return hit;
   }
+}
+// Keep an open review chat reachable after its preview stops or its round ages out.
+function reviewChats(reviews,waiting) {
+  const chats=[];
+  for(const p of panes()){
+    if(!p.terminal || waiting.some(r=>r.id===p.tab))continue;
+    if(!p.app && !shared("workspace.sandboxes")?.[p.terminal]?.ready)continue;
+    const topic=shared("workspace.info."+p.terminal)?.topic;
+    const ref=/^(?:Review|Plan) · ([\w-]+\/[\w.-]+#\d+)$/.exec(topic??"")?.[1];
+    if(ref && !reviews.some(r=>r.name===ref))chats.push({...p,ref});
+  }
+  return chats;
 }
 // A review in another tab should not add controls to unrelated work.
 function chatRound() {
@@ -39,17 +51,18 @@ function action(key) {
   if (standalone() && !["chat","panes","terminal","changes","files"].includes(key)) {
     return notify({title:"Workspace integration required",body:"After configuring the broker and reviews, choose Workspace in Settings → Look → Agent sessions.",level:"warning"});
   }
-  const section={bounds:"Bounds",timeline:"Workflow",read:"Read"}[key];
-  const selected=!node("review-progress")?.hidden && shared("workspace.reviewPanel")?.path;
+  const section={bounds:"Bounds",timeline:"Workflow",read:"Read",findings:"Findings"}[key];
+  const request=!node("review-progress")?.hidden && shared("workspace.reviewPanel");
+  const selected=request?.path || (request?.run?"early/"+request.run:null);
   const current=selected||chatRound()||shared("workspace.liveRound");
   if(section)return show("detail",current||undefined,section);
   if(key==="chat") return toggle();
   if(key==="panes" && focused()?.pane)return openOverlay({mod:"menu",kind:"popup",width:230,props:{tab:"pane",target:{pane:focused().pane,terminal:focused().terminal}}});
   if(key==="custom")return openOverlay({mod:"workspace-plus",kind:"dialog",width:0.9,height:0.9,props:{screen:"new",custom:true}});
-  if (key==="findings") return show("detail",current||null,"Findings");
   if (key==="latest") {
     if (!node("review-progress")?.hidden) return run("layout.hide",{id:"review-progress"});
-    return openProgress(current?{path:current}:undefined);
+    const running=shared("workspace.activeReviews")??[];
+    return openProgress(current?{path:current}:running.length===1?running[0]:{});
   }
   if(key==="masters")return openPermissions();
   if (["new","archive","budget"].includes(key)) return show(key);
@@ -114,11 +127,14 @@ export default class Desk extends View {
         if (r.code !== 0) throw Error();
         this.data = JSON.parse(r.stdout);
         this.waiting=pendingReviews(this.data.reviews);
-        const live=this.data.reviews.filter(r=>r.active && r.path);
-        const refs=live.map(({name,path})=>({name,path}));
+        const live=this.data.reviews.filter(r=>r.active);
+        const refs=live.map(({name,path,run})=>({name,path,run}));
+        const previous=shared("workspace.activeReviews")??[];
+        if(folded("reviews") && refs.some(r=>!previous.some(p=>r.run?p.run===r.run:p.path===r.path)))
+          setShared("desk.fold.reviews",false);
         if(JSON.stringify(refs)!==JSON.stringify(shared("workspace.activeReviews")??[]))
           setShared("workspace.activeReviews",refs);
-        const active=live.length===1?live[0].path:null;
+        const active=live.length===1?live[0].path??null:null;
         if(shared("workspace.liveRound")!==active)setShared("workspace.liveRound",active);
         this.message = "";
       } catch {
@@ -147,11 +163,11 @@ export default class Desk extends View {
     };
     return h_flex().id("workspace-tools").size_full().items_center().px(8).gap(3).border_t(1).border_color(t.border).text_size(12.5)
       .on_size_change(({width},cx)=>{const amount=width/settings().zoom;if(amount!==this.barWidth){this.barWidth=amount;cx.notify();}})
-      .child(tool("chat","monitor",mode()==="chat"?"Show CLI":"Show chat"))
+      .when(canToggle(),e=>e.child(tool("chat","monitor",mode()==="chat"?"Show CLI":"Show chat")))
       .child(tool("terminal","terminal","Terminal"))
       .child(div().flex_1())
       .when(!standalone(),e=>e.child(tool("new","square-pen","New review"))
-        .child(tool("archive","clock","History & stats")))
+        .when(node("sidebar")?.hidden||node("sidebar")?.size?.px<160,b=>b.child(tool("archive","clock","Reviews"))))
       .when(reviewTools,e=>e.child(tool("latest","layers","Workflow"))
         .child(tool("findings","git-compare","Findings")));
   }
@@ -159,11 +175,16 @@ export default class Desk extends View {
   section(t, key, title, count, rows) {
     const closed = folded(key);
     return v_flex().min_h(0).when(!closed,e=>e.flex_1()).when(closed,e=>e.flex_none())
-      .child(h_flex().id(key).h(32).flex_none().gap(6).items_center().px(7).rounded(6).cursor_pointer()
-        .hover(s=>s.bg(t.hover)).on_click(()=>action(key))
-        .child(icon(closed ? "chevron-right" : "chevron-down",12))
-        .child(div().font_semibold().child(title))
-        .child(div().flex_1()).child(div().text_size(11).text_color(t.muted).child(count)))
+      .child(h_flex().h(28).flex_none().items_center().gap(3).px(4)
+        .child(div().id(key+"-toggle").p(4).rounded(5).cursor_pointer().hover(e=>e.bg(t.hover))
+          .accessibility_label((closed?"Expand ":"Collapse ")+title)
+          .on_click(()=>action(key)).child(icon(closed?"chevron-right":"chevron-down",12)))
+        .child(h_flex().id(key).min_w(0).flex_1().h(25).gap(5).items_center().cursor_pointer()
+          .hover(e=>e.text_color(t.accent)).on_click(()=>key==="reviews"?show("archive"):action(key))
+          .when(key==="reviews",e=>e.tooltip("All reviews    Ctrl Alt H"))
+          .child(div().font_semibold().child(title))
+          .child(div().flex_1()).child(div().text_size(11).text_color(t.muted).truncate().child(count))
+          .when(key==="reviews",e=>e.child(icon("chevron-right",12)))))
       .when(!closed,e=>e.child(v_flex().id(key+"-rows").min_h(0).flex_1().overflow_y_scrollbar().mode("hover").children(rows)));
   }
 
@@ -177,26 +198,52 @@ export default class Desk extends View {
 
   reviewRows(t,reviews,waiting,note) {
     const list = [];
+    const chats=reviewChats(reviews,waiting);
+    for(const p of chats){
+      list.push(this.row(t,"review-chat-"+p.pane,t.muted,p.ref.split("/").pop(),"Chat · "+p.terminal,p.ref,
+        ()=>run("pane.focus",{pane:p.pane})));
+    }
     for(const r of waiting) {
       list.push(this.row(t,"pending-"+r.id,r.status==="Needs input"?t.blocked:t.muted,
         r.ref || r.name,r.status,r.name,()=>run("tab.select",{id:r.id})));
     }
+    const dock=node("review-progress");
+    const shown=dock&&!dock.hidden?shared("workspace.reviewPanel"):null;
     for(const [i,r] of reviews.entries()) {
-      if(!r.active && (i===0 ? waiting.length : reviews[i-1].active)) list.push(note("Recent rounds"));
+      if(!r.active && (i===0 ? waiting.length || chats.length : reviews[i-1].active)) list.push(note("Recent rounds"));
       const id="review-"+i, jobs=r.jobs??[];
-      const label=r.name.split("/").pop().replace("#","  #");
-      const status=phase(r);
-      const color=r.stage==="Stopped"||r.failed?t.blocked:r.active?t.accent:t.muted;
-      const open=()=>r.active ? openProgress({refs:[r.name],path:r.path}) :
-        r.path ? show("detail",r.path,"Plan") : show("archive");
-      const hint=r.name+" · "+(r.title||status);
-      if(r.active && !r.path) {
-        list.push(h_flex().id(id).h(28).gap(7).px(8).items_center().flex_none().tooltip(hint)
-          .cursor_pointer().hover(s=>s.bg(t.hover)).on_click(open)
-          .child(div().size(6).rounded_full().bg(color))
-          .child(div().min_w(0).flex_1().truncate().child(label))
-          .child(div().text_size(11).text_color(color).child(status)));
-      } else list.push(this.row(t,id,color,label,status,hint,open));
+      const label=r.name.split("/").pop();
+      if(r.job){
+        const job=r.job,ready=job.state==="ready";
+        const open=()=>r.active?show("archive",r.name):job.reason==="held"?show("detail",job.round):show("new",null,"Plan",{job});
+        list.push(this.row(t,id,ready?t.accent:r.active?t.muted:t.blocked,label,r.stage,r.name,open));
+        continue;
+      }
+      const status=phase(r).replace("Design judge ended","Design ended").replace(/^Report$/,"Report saved");
+      const color=r.stage==="Stopped"||r.stage==="Needs decision"||r.failed?t.blocked:r.active?t.accent:t.muted;
+      const path=r.path || (r.run?"early/"+r.run:null);
+      const onRight=shown&&((path&&path===shown.path)||(r.run&&r.run===shown.run));
+      const open=()=>path ? show("detail",path) : show("archive");
+      const hint=[r.name,r.worktree,r.title||status].filter(Boolean).join(" · ");
+      const subject=r.title?.replace(/^(?:fix|feat|chore|refactor|test|docs|perf|ci|build|style)(?:\([^)]*\))?!?:\s*/i,"");
+      const entry=subject?v_flex().id(id).h(36).gap(0).px(8).rounded(6).justify_center()
+        .hover(s=>s.bg(t.hover)).cursor_pointer().on_click(open).tooltip(hint)
+        .child(h_flex().gap(6).items_center()
+          .child(div().size(6).rounded_full().bg(color).flex_none())
+          .child(div().min_w(0).flex_1().truncate().font_semibold().child(label))
+          .child(div().max_w(95).truncate().text_size(11).text_color(color).child(status)))
+        .child(div().pl(12).truncate().text_color(t.muted).text_size(11.5).child(subject))
+        :this.row(t,id,color,label,status,hint,open);
+      list.push(h_flex().w_full().items_center().flex_none().child(entry.min_w(0).flex_1())
+        .when(!!path&&!onRight,e=>e.child(div().id(id+"-chat").flex_none().px(6).py(4).rounded(5)
+          .cursor_pointer().text_size(11.5).text_color(t.accent).hover(s=>s.bg(t.hover))
+          .tooltip("Open review chat in Herdr").on_click(()=>show("detail",path,"Plan",{openChat:true})).child("Chat"))));
+      if(r.active&&!onRight) {
+        list.push(div().id(id+"-environment").px(8).pb(3).text_size(11).text_color(t.muted)
+          .flex_none().cursor_pointer().on_click(()=>openProgress({refs:[r.name],path:r.path,run:r.run}))
+          .tooltip("Show progress on the right").child((r.agent||"Session")+" · "+(r.session||"Unknown")+
+            "     Workers · "+(r.workers||"Unknown")));
+      }
       if(!r.active || !node("review-progress")?.hidden) continue;
       const counts=[r.done+" done",jobs.length+" running",r.failed?r.failed+" stopped":""].filter(Boolean);
       list.push(note(r.count ? counts.join(" · ") : r.detail));
@@ -209,11 +256,14 @@ export default class Desk extends View {
             .child([job.model,job.effort,job.minutes==null?"":job.minutes?job.minutes+"m":"<1m"].filter(Boolean).join(" · "))));
       }
     }
-    if (!list.length) list.push(note(this.message || "No recent rounds"));
+    if (!list.length && !this.message) list.push(note("No recent rounds"));
     return list;
   }
 
   render(cx) {
+    return this.content(cx).when(!!uiFont,e=>e.font_family(uiFont));
+  }
+  content(cx) {
     const t = theme();
     if (this.reviewPanel) return this.reviewPanel.render(t);
     if (this.start) return this.start.render(t);
@@ -228,8 +278,6 @@ export default class Desk extends View {
     const note = text => div().px(8).py(5).text_size(11.5).text_color(t.muted).flex_none().child(text);
     const list = this.reviewRows(t,reviews,this.waiting??[],note);
     const needs = [];
-    if (!decisions.length) needs.push(note("Nothing waiting"));
-    if (this.message) needs.push(note(this.message));
     const groups = new Map();
     for (const d of decisions) {
       if (!groups.has(d.change)) groups.set(d.change, []);
@@ -248,13 +296,14 @@ export default class Desk extends View {
         needs.push(this.row(t,d.id,t.accent,d.call,d.id,d.call,(_,cx)=>{
           this.decision=this.decision===d.id?null:d.id;cx.notify();
         }));
-        if (this.decision===d.id) needs.push(note(dayMonth(d.date)+" · "+d.call),note(d.pick));
+        if (this.decision===d.id) needs.push(note(dayMonth(d.date)+" · "+d.pick));
       }
     }
     if(node("sidebar")?.size?.px<160)return div();
     return v_flex().size_full().px(8).py(4).gap(4).text_size(12).text_color(t.foreground)
       .child(this.permissions?.render(t) ?? div())
-      .child(this.section(t,"reviews","Reviews",live+" live"+(this.waiting?.length?" · "+this.waiting.length+" waiting":""),list))
-      .child(this.section(t,"needs","Needs you",decisions.length+" decisions",needs));
+      .when(Boolean(this.message),e=>e.child(note(this.message)))
+      .child(this.section(t,"reviews","Reviews",[live?live+" live":"",this.waiting?.length?this.waiting.length+" waiting":""].filter(Boolean).join(" · "),list))
+      .when(!!needs.length,e=>e.child(this.section(t,"needs","Needs you",decisions.length+" decisions",needs)));
   }
 }

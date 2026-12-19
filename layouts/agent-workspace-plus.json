@@ -345,7 +345,7 @@
               "children": [
                 {
                   "id": "sheet",
-                  "type": "column",
+                  "type": "row",
                   "children": [
                     {
                       "id": "conversation-view",
@@ -435,9 +435,11 @@
                         }
                       ],
                       "size": {
-                        "px": 300
+                        "px": 368
                       },
-                      "min": 170,
+                      "min": 280,
+                      "max": 900,
+                      "padding": [1, 0],
                       "hidden": true
                     }
                   ],

@@ -1,4 +1,4 @@
-import { layout, panes, run, shared } from "herdr";
+import { layout, panes, run, shared, setShared } from "herdr";
 import { herdr } from "./backstage.js";
 import { localId, qualifyAddress } from "./identity.js";
 
@@ -89,6 +89,11 @@ export async function openChat(target, extra = {}) {
 }
 
 export async function showTerminal(target) {
+  if (shared("layout") === "agent-workspace-plus") {
+    if (!target || !panes().some(p => p.tab === target.tab && p.pane === target.pane && p.terminal === target.terminal)) return;
+    const key = "workspace.tabViews";
+    setShared(key, { ...shared(key), [target.tab]: "main" });
+  }
   await herdr("layout.select", { stack: "conversation-view", child: "main" });
   if (target && panes().some((p) => p.pane === target.pane && p.tab === target.tab && p.terminal === target.terminal))
     await herdr("pane.focus", { pane: target.pane });

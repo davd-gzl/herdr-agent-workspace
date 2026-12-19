@@ -9,7 +9,7 @@ import { v_flex, h_flex, TextView, TextareaState, Textarea, Popover, HoverCard, 
 import {
   checking, exec, hc, run, props, terminals, panes, spaces, theme, settings, appHome, home,
   watchFolder, nextCommand, pickFolder, shared, setShared, closeOverlay, machines, openOverlay, notify,
-  layout, layoutOptions, keys, window as appWindow,
+  fonts, layout, layoutOptions, keys, window as appWindow,
 } from "herdr";
 import * as fs from "fs/promises";
 import { Buffer } from "buffer";
@@ -88,7 +88,8 @@ function sessionTopic(entries) {
 }
 
 const PAGE = 60;
-const CHAT_WIDTH = 1080;
+const CHAT_WIDTH = 800;
+const uiFont = typeof fonts === "function" && fonts().includes("Liberation Sans") ? "Liberation Sans" : null;
 
 // Observe delivery only. Neither private instructions nor attachments belong in layout state.
 function reviewRequest(message, terminal, start) {
@@ -188,8 +189,15 @@ const modesOf = (kind) => (kind === "codex" ? CODEX_MODES : kind === "agy" ? AGY
 // Shortcuts: ⌘ on macOS, Ctrl on Linux and Windows.
 const MAC = (() => { try { return appWindow().platform === "macos"; } catch { return true; } })();
 const shortcut = (key) => (MAC ? `⌘${key}` : `Ctrl+${key}`);
-const modeOf = (screen) => /accept edits on/i.test(screen) ? "acceptEdits" : /plan mode on/i.test(screen) ? "plan"
-  : /auto mode on/i.test(screen) ? "auto" : /bypass permissions on/i.test(screen) ? "bypassPermissions" : "default";
+// Read only Claude's footer. Mode names in the conversation are ordinary text.
+function modeOf(screen) {
+  for (const line of screen.trimEnd().split("\n").slice(-4).reverse()) {
+    if (/^\s*\? for shortcuts\b/i.test(line)) return "default";
+    const footer = /^\s*(?:⏵⏵|⏸|⏩)\s*(accept edits|plan mode|auto mode|bypass permissions) on\b/i.exec(line);
+    if (footer) return {"accept edits":"acceptEdits","plan mode":"plan","auto mode":"auto","bypass permissions":"bypassPermissions"}[footer[1].toLowerCase()];
+  }
+  return null;
+}
 const agyFooterStatus = (screen) => {
   const m = /(?:^|\s{2,})(auto|accept-edits|plan|default|yolo)\s+·\s+([^\n·]+?)(?:\s+·\s+(low|medium|high|xhigh|max))?\s*$/im.exec(screen ?? "");
   if (!m) return null;
@@ -259,7 +267,7 @@ function shellCommands(code) {
   return (prompted.length ? prompted.map((l) => l.replace(/^\s*[$%>]\s/, "")) : lines).join("\n").trim();
 }
 
-// A reply cut into markdown and fenced code blocks: [{ md } | { code, lang, fence }].
+// A reply cut into markdown and fenced code blocks: [{ md } | { code, lang }].
 // Fences may be indented (a block inside a list item); its lines lose that indent.
 function splitCode(text) {
   const lines = text.split("\n");
@@ -275,7 +283,7 @@ function splitCode(text) {
     if (md.join("").trim()) out.push({ md: md.join("\n") });
     md = [];
     const code = lines.slice(i + 1, j).map((l) => (l.startsWith(indent) ? l.slice(indent.length) : l.trimStart())).join("\n");
-    out.push({ code, lang, fence });
+    out.push({ code, lang });
     i = j;
   }
   if (md.join("").trim() || !out.length) out.push({ md: md.join("\n") });
@@ -409,6 +417,20 @@ export default class Chat extends View {
 
     if(checking())return;
     if(this.presentation)cx.timer.every(240,cx=>{
+      const draft=shared("workspace.preparePost");
+      if(draft?.until>Date.now() && draft.id && draft.id===sessionOf(this.file) &&
+          (!draft.address||draft.address===this.terminalId) && this.chatVisible() && this.sessionResolved &&
+          this.t?.kind==="claude" && !machineOf(this.term)){
+        setShared("workspace.preparePost",null);
+        if(this.input.value()||this.attach?.length){
+          this.error="Your draft was kept. Clear the composer and choose the post option again.";
+        }else if(/^projects\/[\w.-]+\/reviews\/[\w.-]+\/\d+-[a-f0-9]{7,40}$/.test(draft.key) &&
+            /^(?:design-comment|comment(?:[_.-][\w.-]+)?)\.md$/.test(draft.file)){
+          this.input.set_value("/ws:post "+(draft.ai?"ai ":"")+draft.key+"/"+draft.file);
+          this.input.focus();
+        }
+        cx.notify();
+      }
       const request=shared("workspace.focusChat");
       if(request?.address===this.terminalId && request.until>Date.now() && this.chatVisible()) {
         setShared("workspace.focusChat",null);
@@ -847,7 +869,7 @@ export default class Chat extends View {
 
   tinyButton(id, icon, tip, action, t) {
     return div().id(id).flex_none().size(24).flex().items_center().justify_center().rounded(6).cursor_pointer()
-      .bg(t.background).border_1().border_color(t.border).text_color(t.muted)
+      .text_color(t.muted)
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action)
       .child(svg(`mods/chat/icons/${icon}.svg`).size(12));
@@ -882,23 +904,25 @@ export default class Chat extends View {
   // chat when one is open; otherwise Play puts the code in the message box.
   reply(e, t) {
     const parts = splitCode(e.text ?? "").flatMap(part => part.md != null ? splitMarkdownTables(part.md) : [part]);
-    if (parts.length === 1 && parts[0].md != null) return div().w_full().child(this.markdown(e.key, e.text));
+    if (parts.length === 1 && parts[0].md != null) return div().w_full().child(this.markdown(e.key, e.text, t));
     return v_flex().w_full().gap(8).children(parts.map((p, n) => {
-      if (p.md != null) return div().w_full().child(this.markdown(`${e.key}-${n}`, p.md));
+      if (p.md != null) return div().w_full().child(this.markdown(`${e.key}-${n}`, p.md, t));
       if (p.table) return this.markdownTable(`${e.key}-${n}`, p.table, t);
       const id = `${e.key}-${n}`;
       const done = this.copied === id;
       const con = SHELL_LANGS.has(p.lang.toLowerCase()) ? this.shellPane() : null;
       const conName = con && ((con.program?.shell && con.program.name) || con.title || con.terminal);
-      const btn = (name, icon, tip, action) => div().id(`${name}-${id}`).size(26).flex().items_center().justify_center().rounded(6)
-        .cursor_pointer().bg(t.background).border_1().border_color(t.border).text_color(t.muted)
+      const btn = (name, icon, tip, action) => div().id(`${name}-${id}`).size(24).flex_none().flex().items_center().justify_center().rounded(5)
+        .cursor_pointer().text_color(t.muted)
         .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action)
         .child(svg(`mods/chat/icons/${icon}.svg`).size(13));
-      return div().w_full().relative()
-        .child(this.markdown(id, `${p.fence}\n${p.code}\n${p.fence}`))
-        .child(h_flex().absolute().top(5).right(6).gap(4).items_center().px(6).py(2).rounded(6).bg(t.popover).border(0.5).border_color(t.border)
-          .when(Boolean(p.lang), (el) => el.child(div().pr(4).text_size(11).text_color(t.dim).child(p.lang)))
+      // Native fenced Markdown uses a fixed font size even at high zoom.
+      const html = p.code.split("\n").map(line => line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/\t/g, "    ").replace(/^ +| {2,}/g, spaces => "&nbsp;".repeat(spaces.length)) || "&nbsp;").join("<br>");
+      return v_flex().w_full().min_w(0).flex_none().rounded(12).bg(t.chrome).border_1().border_color(t.border)
+        .child(h_flex().w_full().items_center().pl(12).pr(5).py(2).gap(2)
+          .child(div().flex_1().truncate().text_size(11.5).text_color(t.muted).child(p.lang || "Code"))
           .child(btn("copy", done ? "check" : "copy", done ? "Copied" : "Copy", (_e, cx) => this.copyOut(p.code, id, cx)))
           .child(con
             ? btn("play", this.ran === id ? "check" : "play", this.ran === id ? `Sent to ${conName}` : `Run in ${conName} (${con.terminal})`, (_e, cx) => this.runInConsole(con, p.code, id, cx))
@@ -907,7 +931,10 @@ export default class Chat extends View {
               this.input.replace(p.code);
               this.input.focus();
               cx.notify();
-            })));
+            })))
+        .child(div().w_full().min_w(0).px(12).pb(9)
+          .child(TextView.html(id, "<span>"+html+"</span>").selectable(true)
+            .font_family(settings().font_family || "monospace").text_size(14).line_height("22px").text_color(t.foreground)));
     }));
   }
 
@@ -1372,10 +1399,16 @@ export default class Chat extends View {
         }
         if (changed) cx.notify();
       } else {
-        this.mode = { id: modeOf(r.stdout), logged: this.t?.mode };
-        cx.notify();
+        this.syncClaudeMode(r.stdout, cx);
       }
     });
+  }
+
+  syncClaudeMode(screen, cx) {
+    const id = modeOf(screen);
+    if (!id || (this.mode?.id === id && this.mode.logged === this.t?.mode)) return;
+    this.mode = { id, logged: this.t?.mode };
+    cx.notify();
   }
 
   // Claude Code and Antigravity switch permission mode with shift+tab, in a
@@ -1384,7 +1417,7 @@ export default class Chat extends View {
   setMode(mode, cx) {
     if(this.vibe)return this.vibe.setMode(mode,cx);
     const kind = this.current().kind;
-    this.mode = { id: mode.id, logged: this.t?.mode };
+    if (kind !== "claude") this.mode = { id: mode.id, logged: this.t?.mode };
     cx.spawn(async (cx) => {
       if (kind === "codex") {
         await hc(["send", this.term, "/permissions"]);
@@ -1400,10 +1433,19 @@ export default class Chat extends View {
         return cx.notify();
       }
       const detect = kind === "agy" ? agyModeOf : modeOf;
+      const target = this.term;
+      const seen = new Set();
       for (let i = 0; i < 6; i++) {
-        const screen = (await hc(["read", this.term, "--lines", "4"])).stdout;
-        if (detect(screen) === mode.id) break;
-        await hc(["keys", this.term, "shift+tab"]);
+        const screen = (await hc(["read", target, "--lines", "4"])).stdout;
+        if (target !== this.term) return;
+        const current = detect(screen);
+        if (current === mode.id) break;
+        if (!current || seen.has(current)) {
+          notify({title:"Couldn’t confirm permission mode",body:"Check the available modes in the terminal.",level:"warning"});
+          break;
+        }
+        seen.add(current);
+        await hc(["keys", target, "shift+tab"]);
         await sleep(cx, 350);
       }
       // Not every mode is in the cycle (bypass needs a flag at launch): say where it ended up.
@@ -1908,6 +1950,7 @@ export default class Chat extends View {
       this.stream = null;
       this.running = null;
       this.liveAgyStatus = null;
+      this.mode = null;
       this.tuiQueued = [];
       this.tuiQueueBusy = false;
       this.codexHandoff?.reset();
@@ -1958,7 +2001,8 @@ export default class Chat extends View {
       if(JSON.stringify(shared(id))!==JSON.stringify(data))setShared(id,data);
     }
     if(this.vibe)return this.vibe.check(cx,term);
-    if (kind === "agy" && term?.state === "live") this.readMode(cx);
+    if (term?.state === "live" && (kind === "agy" ||
+        (kind === "claude" && !this.t && term.status !== "blocked"))) this.readMode(cx);
     if (kind && term?.status === "working") {
       if (kind === "codex" || kind === "claude") this.ensureFollow(kind, cx, 0);
       else if (!this.streamLoop) this.follow(kind, cx);
@@ -2070,6 +2114,7 @@ export default class Chat extends View {
         const r = await hc(["read", this.term, "--lines", "40"]);
         if (seq !== this.screenSeq) return;
         const screen = r.stdout.replace(/\s+$/, "");
+        if (kind === "claude") this.syncClaudeMode(screen, cx);
         const ask = menuAtBottom(screen);
         if (!ask && !this.idleAsk) return;
         if (!ask && this.error === ASK_FIRST) this.error = null;
@@ -3055,7 +3100,7 @@ export default class Chat extends View {
       model: this.chosen?.model ?? logged ?? cat?.model,
       effort: this.chosen?.effort ?? liveAgy?.effort ?? this.t?.effort ?? cat?.effort,
       // A pick here holds until the log reports a mode of its own.
-      mode: (this.mode && this.mode.logged === this.t?.mode ? this.mode.id : null) ?? liveAgy?.mode ?? this.t?.mode ?? (kind === "claude" ? "default" : kind === "agy" ? "auto" : null),
+      mode: (this.mode && this.mode.logged === this.t?.mode ? this.mode.id : null) ?? liveAgy?.mode ?? this.t?.mode ?? (kind === "agy" ? "auto" : null),
     };
   }
 
@@ -3168,13 +3213,12 @@ export default class Chat extends View {
     });
   }
 
-  markdown(id, text) {
-    const raw = (key, value) => TextView.markdown(key, value).selectable(true)
+  markdown(id, text, t = theme()) {
+    const raw = (key, value) => TextView.markdown(key, value).selectable(true).text_color(t.foreground)
       .on_link_click((url, cx) => this.openFilePreview(url, cx));
     if (!text.includes("|")) return raw(id, text);
     const parts = splitMarkdownTables(text);
     if (!parts.some(part => part.table)) return raw(id, text);
-    const t = theme();
     return v_flex().w_full().gap(8).children(parts.map((part, index) => part.table
       ? renderTable(`${id}-${index}`, part.table, t, settings().dark, raw)
       : raw(`${id}-${index}`, part.md)));
@@ -3195,6 +3239,8 @@ export default class Chat extends View {
   }
 
   entry(e, t, last, nextKind = null) {
+    const narrow = this.width < 480;
+    const prose = el => el.text_size(narrow ? 15 : 16).line_height(narrow ? "24px" : "26px");
     if (e.kind === "error") return v_flex().w_full().gap(6).px(12).py(10).rounded(10)
       .border_1().border_color(t.blocked).bg(t.surface)
       .child(div().text_size(12.5).font_semibold().text_color(t.blocked).child(e.usage ? "Usage limit reached" : "Agent error"))
@@ -3222,14 +3268,14 @@ export default class Chat extends View {
           .child(h_flex().w(36).flex_none().gap(4).when(on, (el) => el
           .child(this.tinyButton(`copyu-${e.key}`, this.copied === `u-${e.key}` ? "check" : "copy", "Copy", (_e, cx) => this.copyOut(e.text, `u-${e.key}`, cx), t).size(16))
           .child(this.tinyButton(`edit-${e.key}`, "edit", "Edit and send again", (_e, cx) => { this.input.set_value(""); this.input.replace(e.text); this.input.focus(); cx.notify(); }, t).size(16))))
-          .child(v_flex().w_auto().max_w(max).min_w(0).flex_none().px(14).py(9).rounded(17).bg(settings().dark ? t.raised : "#f3f3f3").text_size(14).line_height("21px")
-          .child(this.markdown(e.key, emojify(e.text))))));
+          .child(prose(v_flex().w_auto().max_w(max).min_w(0).flex_none().px(14).py(9).rounded(17).bg(t.raised))
+          .child(this.markdown(e.key, emojify(e.text), t)))));
     }
     if (e.kind === "assistant") {
       // Share the completion line with Copy when the transcript includes one.
-      return v_flex().id(`row-${e.key}`).w_full().relative().gap(4).text_size(14).line_height("22px").on_hover(this.hover(e.key))
+      return prose(v_flex().id(`row-${e.key}`).w_full().relative().gap(4)).on_hover(this.hover(e.key))
         .child(this.reply(e, t))
-        .when(!["tools", "changes", "completed"].includes(nextKind), row => row.child(this.replyCopy(e, t)));
+        .when(e.key !== "streaming" && !["tools", "changes", "completed"].includes(nextKind), row => row.child(this.replyCopy(e, t)));
     }
     if (e.kind === "thinking") return this.thinkingView(e, t, last);
     if (e.kind === "notice") {
@@ -3652,14 +3698,14 @@ export default class Chat extends View {
           .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.closeSearch(cx)).child("×"))));
   }
 
-  // The permission mode sits below the composer. Its menu
-  // opens upward. The riskier modes show in the warning color.
+  // The mode shares the model row. Keep the warning color in compact panes.
   modeMenu(term, t) {
     const { kind, mode } = this.current();
     if (!kind&&!this.vibe) return div();
     const modes = this.vibe ? this.vibe.modes : modesOf(kind);
     const now = this.vibe ? this.vibe.mode : modes.find((m) => m.id === mode);
-    const compact=this.width<235;
+    const compact=this.width<510;
+    const shortMode = compact && this.width >= 325 && now?.id === "auto" && kind === "claude";
     const risky = mode === "bypassPermissions" || mode === "full" || now?.id === "auto-approve";
     const hint = this.vibe ? this.vibe.modeHint() :
       kind === "codex" && term?.status === "working" ? "Codex can switch once it stops working." : "";
@@ -3679,7 +3725,8 @@ export default class Chat extends View {
         .text_color(risky ? t.blocked : this.showModes ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover).text_color(risky ? t.blocked : t.foreground))
         .child(svg("mods/chat/icons/permissions.svg").size(14))
-        .when(!compact,el=>el.child(div().child(now?.label ?? "Agent mode")).child(svg("mods/chat/icons/chevron-down.svg").size(12).flex_none().self_center().text_color(t.muted))))
+        .when(shortMode, el=>el.child("Auto"))
+        .when(!compact,el=>el.child(div().max_w(112).truncate().child(now?.label ?? "Agent mode")).child(svg("mods/chat/icons/chevron-down.svg").size(12).flex_none().self_center().text_color(t.muted))))
       .content(menu);
   }
 
@@ -3727,12 +3774,14 @@ export default class Chat extends View {
         else menu.children(efforts.map(e => option("me-"+e,label(e),e===effort,select(null,e))));
       }
       if (term?.status === "working") menu.child(div().px(10).py(6).text_size(11).text_color(t.dim).child("Changes queue until the agent is ready."));
-      const tiny = this.width < 235;
+      const tiny = this.width < 265;
+      const modeSpace = this.width >= 510 ? 134 : this.width >= 325 ? 38 : 0;
+      const modelSpace = this.width - (split ? 305 : 198) - modeSpace - (machineOf(this.term) ? 18 : 0);
       const trigger = h_flex().id(id).flex_none().h(28).px(6).gap(5).items_center().rounded(7).cursor_pointer()
         .text_size(12).text_color(this[state]?t.foreground:t.muted).hover(s=>s.bg(t.hover).text_color(t.foreground))
         .tooltip(this.switching ? "Applying model settings…" : [name,label(effort)].filter(Boolean).join(" · "))
         .when(tiny, el=>el.child(svg("mods/chat/icons/model.svg").size(15)))
-        .when(!tiny, el=>el.child(div().max_w(isEffort?87:Math.min(172,Math.max(52,this.width-(split?280:170)))).truncate().child(title)))
+        .when(!tiny, el=>el.child(div().max_w(isEffort?78:Math.min(172,Math.max(46,modelSpace))).truncate().child(title)))
         .child(this.switching && !isEffort ? div().frames(SPINNER,90) : svg("mods/chat/icons/chevron-down.svg").size(11).flex_none());
       return Popover.new(id+"-menu").anchor("bottom_left").open(Boolean(this[state]))
         .on_open_change((open,cx)=>{this[state]=open;cx.notify();}).trigger(trigger).content(menu);
@@ -3769,7 +3818,7 @@ export default class Chat extends View {
     const runMt = streamText ? 8 : streamMt;
     // The conversation sits in a centered column as wide as the message card.
     const side = gutter(this.width);
-    const content = v_flex().id("content").absolute().left(0).right(0).bottom(-this.off).px(side).py(10).gap(0)
+    const content = v_flex().id("content").when(!!uiFont, el => el.font_family(uiFont)).absolute().left(0).right(0).bottom(-this.off).px(side).py(10).gap(0)
       .on_size_change((size, cx) => {
         const height=size.height/(settings().zoom||1);
         if (height === this.contentH) { this.anchorCard = false; return; }
@@ -3802,7 +3851,7 @@ export default class Chat extends View {
             .child(div().flex_1().min_w(0).child(this.entry(entry, t, false)))
             .child(this.replyCopy(previous, t));
         }
-        return v_flex().w_full().mt(index ? completed ? 0 : tight ? 4 : 8 : 0).child(entry.kind === "pending"
+        return v_flex().w_full().mt(index ? completed ? 0 : tight ? 6 : 16 : 0).child(entry.kind === "pending"
           ? this.queued(entry.message, entry.index, t) : copyReply
             ? v_flex().id(`copy-after-${entry.key}`).w_full().on_hover(this.hover(copyReply.key))
               .child(this.entry(entry, t, index === entries.length - 1, entries[index + 1]?.kind))
@@ -4060,6 +4109,7 @@ export default class Chat extends View {
       .cursor_pointer().text_size(16).text_color(t.muted).when(Boolean(on), (el) => el.bg(t.hover))
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((event, cx) => { cx.stop_propagation(); action(event, cx); }).child(text);
+    const remote = !this.dialog && machineOf(this.term);
     const focusComposer = (_event, cx) => { cx.stop_propagation(); this.input.focus(); cx.notify(); };
     const card = v_flex().id("composer-card").w_full().max_w(CHAT_WIDTH).flex_none().rounded(19).border(1).border_color(this.inputFocused ? t.input : t.border)
       .on_click(focusComposer)
@@ -4077,7 +4127,7 @@ export default class Chat extends View {
         .on_action("chat_menu_escape", (_e, cx) => this.menuKey({ keystroke: "escape" }, cx))
         .on_action("chat_menu_right", (_e, cx) => this.menuKey({ keystroke: "right" }, cx))
         .on_key_down((e, cx) => this.menuKey(e, cx))
-        .child(Textarea.new(this.input).w_full().px(14).pt(12).pb(this.width<410 ? 9 : 17).border_0().bg(t.background).text_size(14).line_height("21px").text_color(t.foreground)
+        .child(Textarea.new(this.input).w_full().px(14).pt(12).pb(this.width<410 ? 9 : 17).border_0().bg(t.background).text_size(15).line_height("23px").text_color(t.foreground)
           .token((tk) => div().px(6).rounded(6).bg(t.selected).text_color(t.accent).font_medium().child(tk.token.label ?? tk.token.text))))
       .when(Boolean(chosen), (el) => el.child(h_flex().px(16).pb(2).gap(8).text_size(11.5).text_color(t.dim)
         .when(Boolean(chosen?.hint), (r) => r.child(div().flex_none().child(chosen.hint)))
@@ -4085,13 +4135,16 @@ export default class Chat extends View {
       .child(h_flex().px(8).pb(8).gap(3).items_center()
         .child(icon("attach", svg("mods/workspace-chrome/plus.svg").size(17), (_e, cx) => this.pickFiles(cx)).size(28).tooltip("Attach files"))
         .when(!this.dialog && Boolean(this.term), el => el.child(h_flex().flex_none().items_center()
-          .on_click((_event, cx) => cx.stop_propagation()).child(this.modelMenu(term, t))))
+          .on_click((_event, cx) => cx.stop_propagation())
+          .child(this.modelMenu(term, t)).child(this.modeMenu(term, t))))
         .child(div().flex_1().min_w(0))
+        .when(Boolean(remote), row=>row.child(h_flex().items_center().gap(4).text_color(t.muted).tooltip(remote)
+          .child(svg("mods/workspace-chrome/monitor.svg").size(13))
+          .when(this.width>=700, el=>el.child(div().max_w(80).truncate().text_size(12).child(remote)))))
         .child(mic(this,this.input))
         .child(div().id("send").flex_none().size(28).rounded_full().flex().items_center().justify_center().cursor_pointer()
           .text_size(stop ? 12 : 16).font_semibold()
-          .bg(stop || typed || this.dialog ? t.solid : settings().dark ? "#686868" : "#a8a8a8")
-          .text_color(stop || typed || this.dialog ? t.solid_foreground : "#ffffff")
+          .bg(stop || typed || this.dialog ? t.solid : t.dim).text_color(t.solid_foreground)
           .hover((s) => s.opacity(0.85))
           .when(!working || stop || this.dialog, el => el.tooltip(stop ? "Stop" : this.dialog ? "Start" : "Send"))
           .on_click((_e, cx) => { cx.stop_propagation(); return stop ? hc(["interrupt", this.term]) : !this.voice && this.send(cx); })
@@ -4113,12 +4166,7 @@ export default class Chat extends View {
       .when(!this.dialog && this.outbox.failedItems.length > 0, el => el.child(this.failedSendsView(t)))
       .when(!this.dialog && totalQueued > 0 && !inlineQueue, el => el.child(this.outboxView(t)))
       .when(!!ctxBadge,el=>el.child(ctxBadge))
-      .child(h_flex().w_full().justify_center().child(card))
-      .when(!this.dialog && Boolean(this.term), el=>el.child(h_flex().w_full().justify_center()
-        .child(h_flex().w_full().max_w(CHAT_WIDTH).px(6).gap(7).items_center().text_size(12).text_color(t.muted)
-          .when(this.width>=310, row=>row.child(svg("mods/workspace-chrome/monitor.svg").size(13))
-            .child(div().max_w(96).truncate().child(machineOf(this.term) || "Local")))
-          .child(this.modeMenu(term, t)))));
+      .child(h_flex().w_full().justify_center().child(card));
   }
 
   // The / menu over the message box: the commands that match what's typed,

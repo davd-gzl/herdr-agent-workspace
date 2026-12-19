@@ -14,4 +14,10 @@ import publish
 # The installed session front end imports approvals.api and launch.launch.
 # Keep the old API available to drain questions from pre-upgrade sessions.
 approvals.api = publish.api
+if sys.argv[1:2] == ["recover"]:
+    import recovery
+    try:
+        sys.exit(recovery.restore(*sys.argv[2:]))
+    except (TypeError, ValueError, OSError) as error:
+        sys.exit(f"Could not resume chat: {error}")
 runpy.run_path(str(host/"session.py"), run_name="__main__")

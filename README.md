@@ -95,13 +95,18 @@ Closing the panel leaves the review running. **Workflow** and **Findings**
 appear in the bottom bar when the panel is closed and the chat matches an
 active review.
 
-Open **Timeline** to see the table. Click a stage for its plan, jobs or draft.
-Click a judge for its scope, activity, usage and verdicts. **Done / total**
-counts reported candidates. A dash means the runner has no recorded count.
-Matching a file alone never counts as a verdict.
+The graph stays above the review as you scroll. A green check marks a
+finished stage. Running jobs appear first within their stage. Click a stage
+to inspect its jobs or draft. **Overview** shows the decision or findings.
 
-Open **Findings** to see the evidence. From **History & stats**, you can
-revisit a review and reopen its chat if the transcript is available.
+Open **Timeline** to compare input and output tokens, cost and elapsed time
+by agent. Click a column heading to sort. Expand a job for exact usage and
+cache counts. A dash means the runner recorded no value. **Judged** shows
+reported progress against the assigned count when available.
+
+Open **Findings** for evidence. Click **Reviews** in the sidebar to search
+history. Expand the **Rounds** count to see earlier runs for that target.
+Reopen its chat if the transcript is available.
 
 ![Confirmed calendar finding with the finder, judge and three test outcomes](media/finding.png)
 > Herdr’s **Findings** view with sample evidence. The test expected February
@@ -110,7 +115,17 @@ revisit a review and reopen its chat if the transcript is available.
 <details>
 <summary>Runner commands and progress reporting</summary>
 
-**New review** asks Claude to use an isolated local runner. From a writable
+For a single PR on a runner with **Prefill**, **Start review** runs the workspace
+review command in the background. **Prefill** runs just the planner and
+projection. Open **Reviews** to edit settings and start on the planned
+revision. A moved revision needs a new plan. The runner keeps its sandbox,
+design and budget checks. The command cannot approve an exception or publish.
+Jobs and their logs stay under the local state directory for this workspace.
+The estimate reflects the original plan. After edits the runner prices the
+new configuration before dispatch.
+
+Batches, source-only reviews and older runners keep the managed Claude
+launch. Chats continue through the session broker. From a writable
 workspace terminal, `ws-reviews run owner/repo#283` starts the runner directly
 with its usual arguments and approval checks. It stops at the report.
 
@@ -128,9 +143,9 @@ using the original runner may show only batch sizes and recorded verdicts.
 | Ctrl + Alt + | Action |
 | --- | --- |
 | R / M | New review / configure a review |
-| H / W | History / review progress |
+| H / W | Reviews / review progress |
 | F / J | Findings / read in order |
-| B / T | Bounds / workflow |
+| B / T | Bounds / timeline |
 | P | Permissions |
 | C / S | Chat or terminal / pane controls |
 | D | Budgeted task |

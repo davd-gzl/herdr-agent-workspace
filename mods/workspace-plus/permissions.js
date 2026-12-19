@@ -297,8 +297,8 @@ export class Permissions {
   }
   requestRow(t,q){
     const d=destination(q.title),on=this.checked.has(q.id),active=!!this.active&&q.address===this.active;
-    const title=d.branch?d.target+" → "+d.branch:d.target;
-    const cell=row().id("pick-"+q.id).px(7).py(4).gap(8).rounded(6).cursor_pointer()
+    const title=d.branch?"Push → "+d.branch:d.target;
+    const cell=row().id("pick-"+q.id).tooltip(q.title).px(6).py(3).gap(6).rounded(6).cursor_pointer()
       .when(on||(!this.manual&&this.selected===q.id),e=>e.bg(t.selected))
       .when(this.manual&&!on&&this.selected===q.id,e=>e.bg(t.hover))
       .when(active,e=>e.border_l(2).border_color(t.accent))
@@ -309,18 +309,18 @@ export class Permissions {
       .child(row().size(15).rounded(4).justify_center().border_1().border_color(on?t.accent:t.dim)
         .when(on,b=>b.bg(t.accent).child(icon("check",12).text_color("#ffffff")))));
     return cell.child(v_flex().flex_1().min_w(0).gap(1)
-      .child(div().font_medium().line_height("17px").child(wrap(title)))
+      .child(div().font_semibold().line_height("16px").child(wrap(title)))
       .child(row().text_size(11.5).text_color(t.muted)
         .child(this.agentLink(t,q,"list").text_color(active?t.accent:t.muted))
-        .when(active,r=>r.child(div().text_color(t.accent).child("· active")))
+        .when(active,r=>r.child(div().text_color(t.accent).child("· active chat")))
         .when(!!d.visibility,r=>r.child(div().text_color(d.public?t.blocked:t.muted).child("· "+d.visibility)))));
   }
   preview(t,q){
     const detail=this.details.get(q.id),d=destination(q.title);
-    const card=v_flex().flex_none().gap(7).py(12).border_b(1).border_color(t.border)
-      .child(row().child(div().flex_1().min_w(0).font_semibold().child(wrap(d.branch?d.target+" → "+d.branch:d.target)))
+    const card=v_flex().flex_none().gap(5).py(7).border_b(1).border_color(t.border)
+      .child(row().child(div().flex_1().min_w(0).font_semibold().child(wrap(d.branch?"Push → "+d.branch:d.target)))
         .child(row().text_size(11.5).text_color(t.muted).child(this.agentLink(t,q,"preview"))));
-    if(d.visibility)card.child(div().text_size(12).text_color(d.public?t.blocked:t.muted).child(d.visibility));
+    if(d.visibility)card.child(div().font_semibold().text_size(12).text_color(d.public?t.blocked:t.muted).child(d.public?"Public repository":"Private repository"));
     if(detail?.failed)return card.child(row().id("retry-"+q.id).cursor_pointer().text_color(t.blocked)
       .on_click((_,cx)=>{this.load(q,cx);cx.notify();}).child("Couldn’t load request · Retry"));
     return card.child(div().flex_none().line_height("19px").child(detail?.id===q.id?wrap(detail.details,true)||"No details":"Loading…"));
@@ -332,7 +332,7 @@ export class Permissions {
     for(const [name,items] of groups){
       const closed=this.folded.has(name),active=this.active&&items.some(q=>q.address===this.active);
       const count=items.filter(q=>this.checked.has(q.id)).length;
-      nav.child(row().id("group-"+name).px(6).py(6).gap(6).rounded(5).cursor_pointer().hover(e=>e.bg(t.hover))
+      nav.child(row().id("group-"+name).px(6).py(4).gap(6).rounded(5).cursor_pointer().hover(e=>e.bg(t.hover))
         .on_click((_,cx)=>{
           if(closed)this.folded.delete(name);else this.folded.add(name);
           this.handle.focus();this.sync(cx);cx.notify();
@@ -343,12 +343,12 @@ export class Permissions {
         .when(name==="Merges",e=>e.child(gap()).child(muted("One at a time"))));
       if(!closed)for(const q of items)nav.child(this.requestRow(t,q));
     }
-    const body=v_flex().h_full().min_w(0).min_h(0).flex_1().gap(7).pl(16);
+    const body=v_flex().h_full().min_w(0).min_h(0).flex_1().gap(5).pl(12);
     if(!batch.length)body.child(muted(this.offline?"Permissions unavailable":!groups.size?(this.query?"No matching requests":"No pending requests"):list.length?"Select requests or click a row to review it":"Open a group to review requests"));
     else{
       const name=section(batch[0]),total=this.items("").filter(q=>section(q)===name).length;
       body.child(row().child(div().font_semibold().text_size(15).min_w(0).child(wrap(name))).child(gap())
-        .child(muted(this.checked.size?batch.length+" of "+total+" selected":"One request")));
+        .child(muted(this.checked.size?batch.length+" of "+total+" selected":"")));
       const details=v_flex().id("details-"+batch.map(q=>q.id).join(",")).flex_1().min_h(0).overflow_y_scrollbar();
       for(const item of batch)details.child(this.preview(t,item));
       body.child(details);
@@ -359,10 +359,10 @@ export class Permissions {
           this.checked.clear();this.error="";
           cx.notify();
         }).child("Clear selection"));
-      body.child(buttons);
+      body.child(buttons.flex_none());
     }
     if(this.error)body.child(div().text_color(t.blocked).child(this.error));
-    return v_flex().id("permission-inbox").size_full().p(15).gap(10).bg(t.popover).text_size(13).text_color(t.foreground)
+    return v_flex().id("permission-inbox").size_full().p(12).gap(7).bg(t.popover).text_size(13).text_color(t.foreground)
       .track_focus(this.handle).on_key_down((e,cx)=>{
         if(!list.length||this.sending)return;
         const idx=list.findIndex(x=>x.id===this.selected);

@@ -1,0 +1,154 @@
+--- a/review_profile.py
++++ b/review_profile.py
+@@ -101,14 +101,16 @@
+     worker_config = {**config, 'tasks': {t: spec for t, spec in tasks.items()
+                                          if t not in ('review_planner', 'review_drafter', 'review_second_judge')}}
+-    pipeline = models.review_models(json.loads(args.pipeline.read_text()), worker_config)
++    pipeline = json.loads(args.pipeline.read_text())
++    pipeline['third_finder'] = {}
++    models.review_models(pipeline, worker_config)
+     if 'review_second_judge' in tasks:
+         pipeline['second_judge'] = models.task(config, 'review_second_judge')[0][0]
+     stages = {}
+-    for stage in ('planner', 'finder', 'content_finder', 'verifier', 'reflector', 'cross_family', 'second_judge'):
++    for stage in ('planner', 'finder', 'content_finder', 'verifier', 'reflector', 'cross_family', 'second_judge', 'third_finder'):
+         options = pipeline.get(stage)
+         if options is None:
+             continue
+         worker_model = options.get('model')
+-        if not worker_model and stage in ('content_finder', 'reflector', 'cross_family'):
++        if not worker_model and stage in ('content_finder', 'reflector', 'cross_family', 'third_finder'):
+             continue  # optional stages keep their runtime fallback unless configured
+         model = worker_model or orchestrator['model']
+@@ -149,4 +151,9 @@
+         stages[stage] = stage_assignment
+
++    if 'third_finder' in stages:
++        if 'finder' not in stages.get('cross_family', {}).get('roles', []):
++            raise ValueError('Enable a second finder first')
++        if stages['third_finder']['model'] in (stages['finder']['model'], stages['cross_family']['model']):
++            raise ValueError('Choose a different model for the third finder')
+     if args.effort:
+         stages['finder'].update(effort=args.effort, fixed_effort=True)
+--- a/review-plan.py
++++ b/review-plan.py
+@@ -412,5 +412,5 @@
+     cfg['_suite_min'] = suite_min
+     packing, judge_batches, critical_batches, targets = plan_of(cfg)
+-    xfs = [p for p in packing if is_xf(p)]
++    xfs = [p for p in packing if is_xf(p) and p.get('slot') != 'AB:third']
+     rows, agents, out, eq, minutes, cr, cw, estimates = project(cfg, cands, angles, m, topics, bundles=judge_batches,
+                                                                critical=critical_batches, packing=packing, targets=targets)
+@@ -550,5 +550,5 @@
+   const { resolveTarget } = await import(pathToFileURL(process.argv[2]));
+   plan.targets = { efforts: plan.efforts, reflect_expected: plan.reflect_expected || A.stages.reflector?.always || false };
+-  for (const stage of ["finder", "verifier", "cross_family", "second_judge"]) {
++  for (const stage of ["finder", "verifier", "cross_family", "second_judge", "third_finder"]) {
+     plan.targets[stage] = resolveTarget(A.stages[stage] || {}, A.model, A.harness);
+   }
+@@ -600,5 +600,5 @@
+         sys.exit(f'review-plan: the runner stopped before its plan: {json.dumps(got)[:300]}')
+     xf = (cfg.get('cross_family') or {}).get('model')
+-    framing = {'A': 'A', 'B': 'B', 'AB': 'A then B', 'A:xf': f'A, on {xf}', 'B:xf': f'B, on {xf}', 'AB:xf': f'A then B, on {xf}'}
++    framing = {'A': 'A', 'B': 'B', 'AB': 'A then B', 'AB:third': 'A then B, third finder', 'A:xf': f'A, on {xf}', 'B:xf': f'B, on {xf}', 'AB:xf': f'A then B, on {xf}'}
+     # Each code finder carries its bundle's map row: its zones, its label, its effort and whether a second judge follows.
+     bundles = {b['id']: b for b in got.get('bundles', [])}
+@@ -723,5 +723,6 @@
+     finds_on = targets.get('finder', {}).get('model') or run_on(cfg['finder'])
+     content_finders = [p for p in packing or [] if content_job(p)]
+-    twins = [p for p in packing or [] if is_xf(p)]
++    thirds = [p for p in packing or [] if p.get('slot') == 'AB:third']
++    twins = [p for p in packing or [] if is_xf(p) and p.get('slot') != 'AB:third']
+     f = cfg['finder']; v = cfg['verifier']
+     run = [a for a in (angles or ANGLES) if f.get('angles') is None or a in f['angles']]  # [] runs no general angle, as the runner reads it
+@@ -731,5 +732,5 @@
+     nf = nfinders if nfinders is not None else walk
+     if packing is not None:
+-        nf = len(packing) - len(twins)
++        nf = len(packing) - len(twins) - len(thirds)
+     effort = f['effort']
+     if packing is not None:
+@@ -808,4 +809,8 @@
+         rows.append((f'cross-family finder x{len(twins)}', cross_family, distribution(True), 'a second family reads the same bundles',
+                      'skills/review-finder/SKILL.md and the same bundles as the first finders', len(twins)))
++    if thirds:
++        third = thirds[0]['launch']
++        rows.append((f'third_finder x{len(thirds)}', third['model'], third['effort'], 'one independent pass per bundle',
++                     'both angles on the same bundle', len(thirds)))
+     if reflect and reflector:
+         rows.append(('reflector', reflector.get('model') or 'session', reflector['effort'],
+@@ -869,4 +874,6 @@
+             if content_job(finder):
+                 role = 'Content finder'
++            elif finder.get('slot') == 'AB:third':
++                role = 'Third finder'
+             elif is_xf(finder):
+                 role = 'Cross-family finder'
+--- a/workflows/review-pipeline.js
++++ b/workflows/review-pipeline.js
+@@ -368,5 +368,6 @@
+ const MAX_PER_BUNDLE = Number(FCFG.max_per_bundle) || 5
+ const OWN_SLOTS = TWO ? ['A', 'B'] : ['AB']
+-const slotName = f => f.xf ? `${f.slot}:xf` : f.slot || f.kind
++const THIRD = A.stages?.third_finder
++const slotName = f => f.third ? 'AB:third' : f.xf ? `${f.slot}:xf` : f.slot || f.kind
+ // The session's slots first, then their twins, so a cap cuts a twin before a finder of the session's; the bundle
+ // keeps the slots cut, for the log and the plan.
+@@ -374,4 +375,8 @@
+   const own = u.code.length ? OWN_SLOTS : ['AB']
+   const all = [...own.map(slot => ({ slot, xf: false })), ...(XF_FINDS ? own.map(slot => ({ slot, xf: true })) : [])]
++  if (THIRD?.model) {
++    if (!XF_FINDS || all.length >= MAX_PER_BUNDLE) throw new Error('Third finder requires a second finder and room under the bundle limit')
++    all.push({ slot: 'AB', xf: true, third: true })
++  }
+   u.cut = all.slice(MAX_PER_BUNDLE).map(slotName)
+   if (u.cut.length) log(`bundle ${u.id}: finder.max_per_bundle ${MAX_PER_BUNDLE} cuts ${u.cut.join(', ')}`)
+@@ -406,5 +411,5 @@
+ // A change of docs alone whose scope names claims gets the claims finder alone, its one agent.
+ const CLAIMS_ALONE = NO_CODE && DIFF_FILES.every(isDoc) && Array.isArray(FCFG.angles) && FCFG.angles.includes('claims') && (CLAIM_FILES.length > 0 || AUTHOR_POINTS.length > 0)
+-const PACKED = BUNDLES.filter(() => CODE_ON && !CLAIMS_ALONE).flatMap(u => slotsOf(u).map(({ slot, xf }) => ({ kind: 'code', slot, bundle: u, group: bundleName(u), xf, bounds: checksBounds(u, slot),
++const PACKED = BUNDLES.filter(() => CODE_ON && !CLAIMS_ALONE).flatMap(u => slotsOf(u).map(({ slot, xf, third }) => ({ kind: 'code', slot, third, bundle: u, group: bundleName(u), xf, bounds: checksBounds(u, slot),
+   framing: `${FRAMING[slot]}${checksBounds(u, slot) ? ` ${BOUND_JOB}` : ''}`,
+   cells: [{ angle: slot, files: u.files }], lines: u.code_lines })))
+@@ -421,4 +426,5 @@
+   const cat = readsCatalog(f) && ALLOWED('catalog') && SECTIONS.some(s => (s.files || []).some(x => files.includes(x)))
+   const angles = [...SLOT_ANGLES[f.slot], ...(f.bounds ? ['bounds'] : []), ...(cat ? ['catalog'] : []), ...(walksCraft(f) ? ['craft'] : [])].join('+')
++  if (f.third) return `third-${f.slot}-${angles}`
+   return f.xf ? `${String(XF).split(/[-_]/)[0]}-${f.slot}-${angles}` : `${f.slot}-${angles}`
+ }
+@@ -430,4 +436,5 @@
+ const finderOpts = f => {
+   const opts = (isContentFinder(f) && CONTENT_FINDER_OPTS) || stageOpts('finder')
++  if (f.third) return { ...opts, model: THIRD.model, harness: THIRD.harness, variants: THIRD.variants, effort: capped(THIRD.effort || finderEffort(f.bundle)) }
+   return { ...opts, effort: isContentFinder(f) && A.stages?.content_finder?.effort ? capped(opts.effort) : finderEffort(f.bundle), ...(f.xf && XF ? XF_OPTS : {}) }
+ }
+@@ -783,6 +790,7 @@
+     // Claude API, which refuses it, so the cell names the model and the error rather than reading as framing A dying.
+     if (!r && f.xf) {
+-      const why = `the cross-family finder on ${XF} returned nothing after its retry${f.error ? `, ${f.error}` : ''}, so bundle ${f.bundle.id} ran without that twin`
+-      log(`${f.label}: ${why}`); THIN.push(thinCell({ angle: `${slotName(f)} on ${XF}`, files: f.bundle.files }, why)); return
++      const failed = f.third ? THIRD.model : XF
++      const why = `the cross-family finder on ${failed} returned nothing after its retry${f.error ? `, ${f.error}` : ''}, so bundle ${f.bundle.id} ran without that twin`
++      log(`${f.label}: ${why}`); THIN.push(thinCell({ angle: `${slotName(f)} on ${failed}`, files: f.bundle.files }, why)); return
+     }
+     if (!r) { log(`${f.label} died; its ${f.cells.length} cell${f.cells.length === 1 ? '' : 's'} go to the round note`); THIN.push(...f.cells.map(u => thinCell(u, `${f.label} died`))); return }
+@@ -1094,5 +1102,5 @@
+     finders: FINDERS.map(f => ({ job: f.job, label: f.label, kind: f.kind, effort: finderOpts(f).effort, files: f.kind === 'bound' || f.kind === 'topic' ? [] : byRisk(filesOf(f)), cells: f.cells.map(cellText), lines: f.lines || 0,
+       ...(f.kind === 'code' ? { bundle: f.bundle.id, critical: !!f.bundle.critical, slot: slotName(f), xf: f.xf, bounds: !!f.bounds } : {}),
+-      ...(CONTENT_FINDER_OPTS && isContentFinder(f) ? { launch: finderOpts(f) } : {}),
++      ...(f.third || (CONTENT_FINDER_OPTS && isContentFinder(f)) ? { launch: finderOpts(f) } : {}),
+       ...(f.guarantees ? { guarantees: f.guarantees } : {}) })) })
+ // args.plan_only: cut the bundles, pack the finders and count the judges' batches, then stop, launching no agent.
+--- a/review-setup.sh
++++ b/review-setup.sh
+@@ -813,8 +813,8 @@
+ os.makedirs(f'{S}/work', exist_ok=True)
+ # The skills commit the round runs, +dirty where the checkout carries edits, which each finder's share records.
+-skills = os.path.dirname(os.environ['HERE'])
++skills = os.path.realpath(os.path.join(os.environ['ROOT'], 'skills'))
+ rev = subprocess.run(['git', '-C', skills, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip()
+ dirty = subprocess.run(['git', '-C', skills, 'status', '--porcelain'], capture_output=True, text=True).stdout.strip()
+-if rev: args['skills_sha'] = rev + ('+dirty' if dirty else '')
++if rev: args['skills_sha'] = rev + ('+dirty' if dirty else '') + '+third-finder'
+ json.dump(args, open(f'{S}/args.json', 'w'), indent=1)
+ PY

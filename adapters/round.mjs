@@ -3,8 +3,10 @@ import { findings, judgeCounts } from "./findings.mjs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
-const root = process.cwd();
-const {findRounds, summarise, readRoundFile} = await import(pathToFileURL(path.join(root,"tools/paseo-plugin/server/rounds.ts")));
+const root = process.env.WS_REVIEW_TREE || process.cwd();
+const localReader=new URL("./review-reader/rounds.ts",import.meta.url);
+const {findRounds, summarise, readRoundFile} = await import(fs.existsSync(localReader)?localReader:
+  pathToFileURL(path.join(process.cwd(),"tools/paseo-plugin/server/rounds.ts")));
 const [key, file] = process.argv.slice(2);
 const rows = findRounds([root]);
 const relative = row => path.relative(root, row.dir);
@@ -34,14 +36,14 @@ if (key==="active-logs") {
   const days=Number(file||0);
   if(!Number.isInteger(days)||days<0)throw Error("Expected days");
   const since=days?Date.now()-days*86400000:0;
-  const query=(process.argv[4]||"").toLowerCase().replace(/^#/,"").replaceAll("-"," ");
+  const query=(process.argv[4]||"").toLowerCase().replaceAll("-"," ");
   const list=[];
   const now=Date.now();
   for(const row of rows){
     if(row.updated<since)continue;
     const info=summarise(row,now);
     const id=info.target?info.target.repo+"#"+info.target.number:row.project+"/"+row.slug;
-    if(![id,relative(row),info.title].join(" ").toLowerCase().replaceAll("-"," ").includes(query))continue;
+    if(/^#\d+$/.test(query)?!id.endsWith(query):![id,relative(row),info.title].join(" ").toLowerCase().replaceAll("-"," ").includes(query))continue;
     const record=name=>{try{return JSON.parse(fs.readFileSync(path.join(row.dir,name),"utf8"));}catch{return null;}};
     const result=record("result.json");
     const items=findings(row.dir,record,info.stages,result).filter(x=>x.state!=="NOT IN FINAL");

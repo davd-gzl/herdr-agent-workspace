@@ -31,4 +31,10 @@ for(const agent of ["vibe","claude","codex"]){
  render();chat.chatHidden=true;render();tasks.splice(0).forEach(t=>t[1]());assert.equal(calls,3);
  term.status="blocked";render();visible=false;tasks.splice(0).forEach(t=>t[1]());assert.equal(calls,3);
 }
-console.log("Diff and status refresh checks passed");
+const modeOf=new Function(code.slice(code.indexOf("function modeOf("),code.indexOf("const agyFooterStatus"))+";return modeOf")();
+assert.equal(modeOf("The message mentions auto mode on a machine"),null);
+assert.equal(modeOf("  ⏵⏵ auto mode on (shift+tab to cycle)"),"auto");
+assert.equal(modeOf("  ⏵⏵ accept edits on\n\n  ⏸ plan mode on"),"plan");
+assert.equal(modeOf("  ⏵⏵ bypass permissions on\n  ? for shortcuts"),"default");
+assert.equal(modeOf("  ⏵⏵ auto mode on\n1\n2\n3\n4"),null);
+console.log("Diff, status refresh and permission footer checks passed");

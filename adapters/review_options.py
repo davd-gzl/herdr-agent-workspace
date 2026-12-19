@@ -1,6 +1,8 @@
 """Shared review launcher options. User-selected profiles live outside the checkout."""
 from pathlib import Path
 from types import SimpleNamespace
+import fcntl
+import time
 import hashlib
 import json
 import os
@@ -13,7 +15,7 @@ import subprocess
 
 LEADS = ("orchestrator","review_planner","review_drafter")
 STAGES = LEADS + ("review_finder","review_content_finder","review_reflector","review_verifier","review_cross_family","review_third_finder")
-CHOICES = {"estimate":tuple(str(n) for n in range(1,50)),"scope":("lean","normal","full"),"width":("tight","standard","wide"),
+CHOICES = {"leadMode":("separate","reuse"),"reflection":("always","auto"),"estimate":tuple(str(n) for n in range(1,50)),"scope":("lean","normal","full"),"width":("tight","standard","wide"),
            "effort":("medium","high","xhigh"),"extra":("mistral",),
            "source":("source-only",),"critical":("critical-path",),
            "roles":("off","finder","judge","both")}
@@ -37,12 +39,24 @@ def write(path,body):
         f.write("\n")
     os.replace(f.name,path)
 
+def settings_file(root):
+    return root/("review.json" if (root/"review.json").is_file() else "models.json")
+
+def runner_scripts(root):
+    # A managed install can pin the review runner independently of the shared checkout.
+    local=Path(__file__).resolve().parent/"review-runtime/scripts"
+    return local if local.is_dir() else root/"skills/scripts"
+
+def supports_prefill(root):
+    path=runner_scripts(root)/"review-start.sh"
+    return path.is_file() and "prefill) PREFILL=1" in path.read_text()
+
 def catalog(root):
-    scripts=root/"skills/scripts"
+    scripts=runner_scripts(root)
     sys.path.insert(0,str(scripts))
     sys.dont_write_bytecode=True
     import models,review_profile
-    data=models.load(root/"models.json")
+    data=models.load(settings_file(root))
     adapters=models.review_adapters(data.get("review_harnesses",{}))
     choices={}
     for name in data["profiles"]:
@@ -90,9 +104,9 @@ def add_progress(folder):
     runner.write_text(script)
     shutil.copy2(Path(__file__).with_name("judge-progress.mjs"),folder/"workflows/judge-progress.mjs")
 
-def local_runner(root,folder,third):
+def local_runner(root,folder,third,custom=False):
     """Build the optional runner only in an isolated profile, never in the checkout."""
-    source=root/"skills/scripts"
+    source=runner_scripts(root)
     copied=("review_profile.py","review-plan.py","review-setup.sh","review-start.sh",
             "workflows/review-pipeline.js","workflows/run-local.mjs")
     (folder/"workflows").mkdir(parents=True)
@@ -103,16 +117,25 @@ def local_runner(root,folder,third):
             if str(rel) in copied:shutil.copy2(path,folder/rel)
             else:(folder/rel).symlink_to(path)
     if third:
-        patch=Path(__file__).with_name("third-finder.patch")
+        patch=Path(__file__).with_name("third-finder-v2.patch" if supports_prefill(root) else "third-finder.patch")
         result=subprocess.run(["patch","--batch","--forward","--fuzz=0","-p1","-i",str(patch)],
                               cwd=folder,capture_output=True)
         if result.returncode:raise ValueError("Runner changed. Update the third finder extension or turn it off.")
+    if custom and supports_prefill(root):
+        # The sandbox mounts the workspace, not a directory of dangling
+        # symlinks. Only the host profile resolver needs this run's settings.
+        start=folder/"review-start.sh"
+        script=start.read_text()
+        marker='selected=$(python3 "$HERE/review_profile.py" "$CONFIG"'
+        if script.count(marker)!=1:raise ValueError("Runner changed. Check the review profile reader.")
+        local='CONFIG=$HERE/../'+settings_file(root).name+'\n'
+        start.write_text(script.replace(marker,local+marker))
     add_progress(folder)
     copied+=("workflows/judge-progress.mjs",)
     spec=importlib.util.spec_from_file_location("local_profile",folder/"review_profile.py")
     module=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module,digest([(folder/key).read_text() for key in copied])
+    return module,digest([str(source),*((folder/key).read_text() for key in copied)])
 
 def prepare(root,o,batch=False,launch=False,save=False):
     data,models,pipeline,resolver=catalog(root)
@@ -126,7 +149,9 @@ def prepare(root,o,batch=False,launch=False,save=False):
     if profile and (not resolver.NAME.fullmatch(profile) or profile not in profiles):raise ValueError("Unknown review profile")
     stages=o.get("stages",{})
     if not isinstance(stages,dict) or set(stages)-set(STAGES):raise ValueError("Unknown stage")
-    custom=bool(stages or o.get("roles"))
+    adaptive=supports_prefill(root) and not o.get("source") and not (o.get("model") or o.get("harness"))
+    if not adaptive and ("leadMode" in o or "reflection" in o):raise ValueError("Choose a standard review with a compatible runner")
+    custom=bool(stages or o.get("roles") or o.get("leadMode") or o.get("reflection"))
     if (custom or profile) and ("model" in o or "harness" in o):
         raise ValueError("Model and harness flags require the workspace profile without stage overrides")
     overlay=dict(profiles.get(profile,{}))
@@ -140,10 +165,18 @@ def prepare(root,o,batch=False,launch=False,save=False):
         assignment={"try":[key]}
         if "effort" in edit:
             allowed=models[key]["variants"] or ["low","medium","high","xhigh","max"]
-            if role in ("review_cross_family","review_third_finder") or models[key]["effort"] or edit["effort"] not in allowed:
+            if role in ("review_cross_family","review_third_finder") or edit["effort"] not in allowed:
                 raise ValueError("Unsupported effort for "+role)
+            if models[key]["effort"]:
+                # A profile-level effort wins over task settings. Give only this
+                # role a private copy so an override never changes its siblings.
+                override="local-"+digest([role,key,edit["effort"]])
+                data["profiles"][override]={**data["profiles"][key],"effort":edit["effort"]}
+                assignment["try"]=[override]
             assignment["effort"]=edit["effort"]
-        if role=="review_cross_family" and overlay.get(role,{}).get("roles"):assignment["roles"]=overlay[role]["roles"]
+        if role=="review_cross_family":
+            inherited=overlay.get(role,tasks.get(role,{}) if settings_file(root).name=="review.json" else {})
+            if inherited.get("roles"):assignment["roles"]=inherited["roles"]
         overlay[role]=assignment
     if "roles" in o:
         role="review_cross_family"
@@ -155,6 +188,25 @@ def prepare(root,o,batch=False,launch=False,save=False):
     third="review_third_finder" in stages
     if third and o.get("extra"):
         overlay.setdefault("review_cross_family",dict(tasks.get("review_cross_family",{})))["roles"]=["finder","judge"]
+    if adaptive:
+        # Older Opus presets set High on every task. Treat it as a baseline
+        # only in automatic mode, without editing the workspace's assignments.
+        policy=dict(overlay.get("defaults",{}))
+        if "adaptive" not in policy and "adaptive" not in data.get("review_defaults",{}):
+            policy["adaptive"]=[]
+            for k in ("finder","verifier","reflector"):
+                role="review_"+k
+                task=overlay.get(role,tasks.get(role,{}))
+                selected=next((models[name] for name in task.get("try",[]) if name in models),{})
+                if not stages.get(role,{}).get("effort") and (selected.get("effort") or task.get("effort")) in (None,"high"):
+                    policy["adaptive"].append(k)
+        else:
+            policy["adaptive"]=[k for k in policy.get("adaptive",data.get("review_defaults",{}).get("adaptive",[]))
+                                if not stages.get("review_"+k,{}).get("effort")]
+        if "leadMode" in o:policy["reuse_lead"]=o["leadMode"]=="reuse"
+        if "reflection" in o:policy["always_reflect"]=o["reflection"]=="always"
+        overlay["defaults"]=policy
+        custom=True
     if custom:
         if not overlay.get("orchestrator") and not tasks.get("orchestrator"):
             raise ValueError("Choose a lead model for custom stages")
@@ -171,15 +223,15 @@ def prepare(root,o,batch=False,launch=False,save=False):
         with tempfile.TemporaryDirectory() as tmp:
             if third or instrument:
                 folder=Path(tmp)/"runner"
-                resolver,revision=local_runner(root,folder,third)
+                resolver,revision=local_runner(root,folder,third,custom)
             if third:
                 original=profiles.pop(profile)
                 profile+="-"+revision
                 profiles[profile]=original
             if profile:args+=["--profile",profile]
-            file=root/"models.json"
+            file=settings_file(root)
             if custom:
-                file=Path(tmp)/"models.json"
+                file=Path(tmp)/file.name
                 write(file,data)
             if profile:resolver.resolve(SimpleNamespace(models=file,pipeline=pipeline,name=profile,head="",effort=o.get("effort"),harness=None))
             if (third or instrument) and launch:
@@ -207,7 +259,7 @@ def prepare(root,o,batch=False,launch=False,save=False):
                 try:(view/item).symlink_to(root/item)
                 except FileExistsError:
                     if not (view/item).is_symlink() or (view/item).resolve()!=(root/item).resolve():raise ValueError("Workspace link changed")
-            write(view/"models.json",data)
+            write(view/settings_file(root).name,data)
     if "model" in o:
         chosen=models.get(o["model"])
         if not chosen or chosen["harness"]!="claude":raise ValueError("Legacy orchestration uses Claude")
@@ -220,7 +272,45 @@ def prepare(root,o,batch=False,launch=False,save=False):
     args.extend(o[k] for k in ("scope","width","effort","extra","source","critical") if k in o)
     return args,view
 
+def saved_profiles(root):
+    folder=location(root,"config")/"profiles"
+    result={}
+    for path in sorted(folder.glob("*.json")):
+        record=json.loads(path.read_text())
+        result[record["name"]]=record["options"]
+    return result
+
+def save_profile(root,name,options):
+    if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}",name) or name!=name.strip():
+        raise ValueError("Use 1–40 letters, numbers, spaces, dots, dashes or underscores. Start with a letter or number.")
+    data,models,_,_=catalog(root)
+    if name.lower() in {"workspace",*(k.lower() for k in data.get("review_profiles",{}))}:
+        raise ValueError("That name belongs to a workspace profile")
+    prepare(root,options,save=True)
+    overlay=data.get("review_profiles",{}).get(options.get("profile"),{})
+    lead=overlay.get("orchestrator",data.get("tasks",{}).get("orchestrator",{}))
+    if not (options.get("model") or options.get("stages",{}).get("orchestrator")
+            or any(k in models and models[k]["lead"] for k in lead.get("try",[]))):
+        raise ValueError("Choose a lead model before saving a profile")
+    folder=location(root,"config")/"profiles"
+    folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+    # Publish the complete file once, even when two editors save the same name.
+    with tempfile.NamedTemporaryFile(mode="w",dir=folder) as f:
+        json.dump({"name":name,"options":options},f,indent=2)
+        f.flush()
+        try:os.link(f.name,folder/(digest(name.lower())+".json"))
+        except FileExistsError:raise ValueError("A profile with this name already exists") from None
+    return {"name":name,"options":options}
+
 def handle(root,command,raw="{}"):
+    if command=="save-profile":
+        record=json.loads(raw)
+        return save_profile(root,record["name"],record["options"])
+    if command=="profile":
+        options=saved_profiles(root).get(raw)
+        if options is None:raise ValueError("Unknown saved profile")
+        prepare(root,options,save=True)
+        return options
     if command=="config":
         data,models,pipeline,resolver=catalog(root)
         cfg=json.loads(pipeline.read_text())
@@ -231,14 +321,15 @@ def handle(root,command,raw="{}"):
             for role,spec in (data["tasks"]|overlay).items():
                 if role not in STAGES:continue
                 key=next((k for k in spec["try"] if k in models),None)
-                plan[role]={"key":key,"effort":spec.get("effort"),"roles":overlay.get(role,{}).get("roles",[])}
+                plan[role]={"key":key,"effort":spec.get("effort"),"roles":(spec if settings_file(root).name=="review.json" else overlay.get(role,{})).get("roles",[])}
             plans[name]=plan
         alias=None
         try:
             value=json.loads((Path.home()/".claude/settings.json").read_bytes()).get("model")
             if isinstance(value,str) and re.fullmatch(r"[\w.\[\]-]{1,50}",value):alias=value
         except (ValueError,OSError):pass
-        return {"session":alias,"plans":plans,"models":models,"defaults":defaults(root),"harnesses":resolver.HARNESSES,
+        return {"prefill":supports_prefill(root),"session":alias,"plans":plans,"models":models,"defaults":defaults(root),"harnesses":resolver.HARNESSES,
+                "savedProfiles":saved_profiles(root),
                 "efforts":{"review_"+k:v.get("effort") for k,v in cfg.items() if isinstance(v,dict)},
                 "lines":cfg["finder"]["bundle_lines"],"slots":cfg.get("slots"),"bundles":{name:cfg["presets"][p]["finder"]["bundle_scale"]
                            for name,p in (("tight","heavy"),("standard","standard"),("wide","light"))},
@@ -247,3 +338,96 @@ def handle(root,command,raw="{}"):
     args,_=prepare(root,o,save=command=="save-defaults")
     if command=="save-defaults":write(location(root,"config")/"defaults.json",o)
     return {"args":args}
+
+
+def jobs(root):
+    """A lock distinguishes a running job from one interrupted by a restart."""
+    rows=[]
+    for path in (location(root,"state")/"jobs").glob("*/job.json"):
+        try:
+            with (path.parent/"lock").open("a") as lock:
+                active=False
+                try:fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                except BlockingIOError:active=True
+                row=json.loads(path.read_text())
+                if not active and row["state"] in ("planning","starting","running"):
+                    row.update(state="failed",message="Interrupted. Retry with the saved settings.")
+                rows.append(row)
+        except (OSError,ValueError,KeyError):continue
+    return rows
+
+
+def sidebar_jobs(rows,pending):
+    labels={"planning":"Planning","starting":"Starting","ready":"Ready to start","failed":"Failed","decision":"Needs decision"}
+    for job in pending:
+        if job["state"] not in labels:continue
+        name=job["target"]
+        current=next((r for r in rows if not r.get("worktree") and r["name"].lower()==name.lower()
+                      and (r.get("active") or abs(r["time"]-job["updated"]/1000)<5)),None)
+        if current and current.get("path") and current["active"]:continue
+        if current is None:
+            current={"name":name}
+            rows.append(current)
+        current.update(time=job["updated"]/1000,active=job["state"] in ("planning","starting"),
+                       stage=labels[job["state"]],job=job)
+
+
+def run_job(path,job,command,root):
+    def save(state,**extra):
+        job.update(state=state,updated=int(time.time()*1000),**extra)
+        write(path,job)
+    try:
+        # The runner owns sandboxing, design and spend checks. It ends at a private draft.
+        with (path.parent/"runner.log").open("w") as log, subprocess.Popen(
+                command,cwd=root,env=dict(os.environ,WORKSPACE_ROOT=str(root)),
+                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors="replace") as process:
+            last=""
+            for line in process.stdout:
+                log.write(line)
+                if line.startswith((":: prefill ",":: decision ")):
+                    plan=json.loads(line.split(" ",2)[2])
+                    if re.fullmatch("[a-f0-9]{40}",plan.get("head","")):
+                        job["plan"]=plan
+                if line.startswith(":: held "):
+                    job["held"]=True
+                if line.startswith(":: workers "):
+                    save("running",round=line.strip().split(" ",2)[2])
+                if line.startswith("review-start: "):last=line.strip()[14:][:300]
+            rc=process.wait()
+        if job.get("held"):save("decision",reason="held",message="Review held. Inspect the private report.")
+        elif rc==0 and job["mode"]=="prefill" and "plan" in job:save("ready")
+        elif rc==0 and job["mode"]=="review":save("finished")
+        elif rc in (4,5):save("decision",message=last,reason="design" if rc==5 else "budget")
+        else:save("failed",message=last or "No result. Check the local runner log.",stale=last.startswith("expected "),log=str(log.name))
+    except (OSError,ValueError,TypeError) as error:
+        save("failed",message=str(error)[:300])
+
+
+def enqueue(root,mode,target,raw):
+    # Accept only a single PR and typed options. No command, approval flag or
+    # executable path can be supplied by a client.
+    if mode not in ("prefill","review") or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*",target):
+        raise ValueError("Enter one PR link or owner/repository#number")
+    opts=json.loads(raw)
+    if not isinstance(opts,dict) or not supports_prefill(root) or opts.get("source"):raise ValueError("This runner cannot prefill a standard review")
+    args,view=prepare(root,opts,launch=True)
+    folder=location(root,"state")/"jobs"/digest(target.lower())
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    path=folder/"job.json"
+    with (folder/"lock").open("a") as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise ValueError("Already running. Open Reviews to track it.") from None
+        command=[str(view/"runner/review-start.sh"),"--ceiling",opts.get("estimate","50"),*args]
+        if mode=="prefill":command.append("prefill")
+        command.append(target)
+        job=dict(target=target,options=opts,mode=mode,state="planning" if mode=="prefill" else "starting",
+                 updated=int(time.time()*1000))
+        write(path,job)
+        if os.fork()==0:
+            try:
+                os.setsid()
+                with open(os.devnull,"r+") as sink:
+                    for fd in (0,1,2):os.dup2(sink.fileno(),fd)
+                run_job(path,job,command,root)
+            finally:os._exit(0)
+    return job

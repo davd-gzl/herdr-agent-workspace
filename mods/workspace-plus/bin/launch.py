@@ -55,10 +55,28 @@ case "$1" in
     ;;
 esac
 shift 3
+# The sandbox has its own session, so the terminal only signals the host
+# process group on resize. Notify this interactive CLI from inside its sandbox.
+if [[ -t 0 && -t 1 && "$1" != */ws-budget ]]; then
+    /usr/bin/python3 -IS -c '
+import os, signal, sys, time
+parent = int(sys.argv[1])
+try:
+    size = os.get_terminal_size(1)
+    while os.getppid() == parent:
+        time.sleep(0.15)
+        current = os.get_terminal_size(1)
+        if current != size and os.getppid() == parent:
+            os.kill(parent, signal.SIGWINCH)
+            size = current
+except OSError:
+    pass
+' "$$" &
+fi
 exec "$@"
 '''
 
-def launch(address,agent,command,root,cap=None,review_root=None):
+def launch(address,agent,command,root,cap=None,review_root=None,source=None):
     if agent not in ("claude","codex","vibe"):raise ValueError("Unknown agent")
     runner, workspace = broker_paths()
     history.mkdir(exist_ok=True,mode=0o700,parents=True)
@@ -80,7 +98,10 @@ def launch(address,agent,command,root,cap=None,review_root=None):
                 args.extend(["--ro",str(path)])
     else:
         args.append("--"+agent)
-    if agent=="claude" and command[1:2]==["--resume"]:
+    if source:
+        import recovery
+        recovery.copy_chat(source, logs)
+    elif agent=="claude" and command[1:2]==["--resume"]:
         sid=command[command.index("--resume")+1]
         from review_chat import transcript
         old=transcript(root,sid)
@@ -109,10 +130,15 @@ def launch(address,agent,command,root,cap=None,review_root=None):
                  WS_WORKDIR=str(work),WS_LOGS=str(logs),PATH=str(home/".local/bin")+":"+os.environ["PATH"])
         for key in ("AGENT_OS_GITHUB","PYTHONPATH","PYTHONHOME","BASH_ENV"):
             env.pop(key,None)
+        token = env.pop("OSC7577_TOKEN", None)
         from vibe_login import session_login
         with session_login(vibe_path,args,env):
             child=subprocess.Popen([*args,"--","/bin/bash","-c",bootstrap,"session",agent,str(vibe_path),str(home),*command],
                                    cwd=cwd,env=env)
             while True:
-                try:return child.wait()
+                try:
+                    if token and cap is None and command[0] == agent:
+                        import recovery
+                        return recovery.wait(child, token, address, agent, logs, root, review_root)
+                    return child.wait()
                 except KeyboardInterrupt:continue

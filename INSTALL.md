@@ -72,6 +72,20 @@ In **Settings → Look**, open **Herdr Agent Workspace** and choose **Agent sess
 
 Open the local workspace and preview a review plan. Verify the repository and branch in the inbox before allowing any real publish.
 
+### Named review profiles
+
+In **New review**, choose the models, effort, coverage and estimate, then select **+ Profile**. Enter a unique name and choose **Save profile**. The profile is available in this workspace on both tabs. **This review** accepts a PR link, `owner/repo#123` or a batch request. **Defaults → Save defaults** changes what future reviews start with. The target, commit pins and file paths stay with the current review.
+
+Profiles live under `$XDG_CONFIG_HOME/agent-workspace/reviews` (usually `~/.config/agent-workspace/reviews`). They reuse the workspace's model catalog and leave `models.json` unchanged. Other clients can read `savedProfiles` from `ws-reviews config` or get the options for one saved profile by name. To validate a profile called `Full pass` without starting a review, run
+
+```bash
+options=$(ws-reviews profile 'Full pass') && ws-reviews preview "$options"
+```
+
+The saved name identifies a set of launcher options. The runner's `--profile` flag still expects a model profile from its own catalog.
+
+The Mistral, DeepSeek and Z.ai marks come from [Lobe Icons](https://github.com/lobehub/lobe-icons) under the [MIT license](mods/workspace-plus/brands/LICENSE).
+
 ## 4. Dictation in either mode (optional)
 
 Put the virtual environment at `~/.local/share/agent-workspace/voice/env` and the weights at `~/.local/share/agent-workspace/voice/ggml-base.bin`. Dictation inserts draft text. Review it before sending.

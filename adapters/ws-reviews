@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""JSON for a local workflow dashboard. Usage: ws-reviews [run REVIEW_ARGS...|history|live|stats [days [search]]|ROUND_PATH [FILE]]"""
+"""JSON for a local workflow dashboard. Usage: ws-reviews [run REVIEW_ARGS...|source ROUND_PATH FILE LINE|history|live|stats [days [search]]|ROUND_PATH [FILE]]"""
 from pathlib import Path
 import os,sys,json,subprocess,runpy
 root=Path(os.environ.get("WS_ROOT",Path.home()/"Projects/agent-workspace"))
@@ -7,10 +7,11 @@ os.chdir(root)
 here=Path(__file__).resolve().parent
 argv=sys.argv[1:]
 reader=here/"round.mjs"
-def read(*args):
-    cmd=["/usr/bin/node","--permission",*[f"--allow-fs-read={p}" for p in (here/"findings.mjs",reader,root/"tools/paseo-plugin/server",root/"projects")],str(reader),*args]
-    return subprocess.check_output(cmd,text=True)
-def matching_setup(key):
+def read(*args,tree=root):
+    # Only the installed reader and the main workspace supply code.
+    cmd=["/usr/bin/node","--permission",*[f"--allow-fs-read={p}" for p in (here/"findings.mjs",reader,here/"review-reader",root/"tools/paseo-plugin/server",tree/"projects")],str(reader),*args]
+    return subprocess.check_output(cmd,text=True,env=dict(os.environ,WS_REVIEW_TREE=str(tree)))
+def matching_setup(key,root=root):
     # Accept only an exact current round with its own matching setup, never a nearby re-review.
     import re
     project=(root/"projects").resolve()
@@ -42,7 +43,107 @@ def matching_setup(key):
         else:table["rows"].append(cols)
     return {"tables":[t for t in rows if t["rows"]],"info":meta}
 
-if argv[:1]==["run"]:
+def resolve_review(route,trees,api,*,source=False):
+    if route.startswith("early/"):
+        for prefix,tree in trees.items():
+            for row in api["reviews"](tree,route[6:],with_folder=source):
+                if prefix:row["worktree"]=tree.name
+                if row.pop("moved",False):
+                    if source:row["_scratchTree"]=tree
+                    tree=root
+                return tree,row.get("path") or row.get("roundKey"),prefix,row
+        sys.exit("Review run no longer available")
+    for prefix,tree in trees.items():
+        if route.startswith(prefix+"projects/"):
+            return tree,route[len(prefix):],prefix,None
+    sys.exit("Review worktree unavailable")
+
+def source_location(tree,key,row,file,line):
+    """Resolve one tracked file at this round's revision, never the active tab."""
+    import re
+    from review_chat import round_path
+    if not key or ".." in Path(key).parts:raise ValueError("Review folder unavailable")
+    directory=round_path(tree,key)
+    if directory!=tree/key:raise ValueError("Review folder unavailable")
+    if (not file or Path(file).is_absolute() or ".." in Path(file).parts
+            or re.search(r"[:\\\x00-\x1f]",file) or not re.fullmatch(r"[1-9]\d*",line)):
+        raise ValueError("Invalid file location")
+    def metadata(name):
+        p=directory/name
+        if not p.is_file() or p.is_symlink() or p.stat().st_size>2000000:return {}
+        return json.loads(p.read_bytes())
+    if row:
+        folder=row["_folder"]
+        revision=metadata("review-profile.json").get("head")
+    else:
+        args=metadata("launch.json").get("args",{})
+        if args.get("round_dir")!=key:raise ValueError("No saved launch for this review")
+        folder=Path(args["scratch"]).parent.parent
+        revision=args.get("pr_head")
+    if (not re.fullmatch("[a-f0-9]{40}",revision or "") or
+            not revision.startswith(directory.name.split("-")[-1])):
+        raise ValueError("Missing or mismatched review revision")
+    head=folder/"head"
+    scratch_tree=row.get("_scratchTree",tree) if row else tree
+    if head.resolve()!=head or not head.is_relative_to(scratch_tree/".worktrees/scratch") or not (head/".git").exists():
+        raise ValueError("Reviewed worktree unavailable")
+    path=head/file
+    if path.resolve()!=path or not path.is_file():raise ValueError("File unavailable at this revision")
+    if path.stat().st_size>2000000:raise ValueError("File too large for preview")
+    def git(*args):
+        return subprocess.check_output(["git","-C",str(head),*args],timeout=4,stderr=subprocess.DEVNULL)
+    if git("rev-parse","HEAD").decode().strip()!=revision:
+        raise ValueError("The worktree has moved since this review")
+    blob=git("rev-parse","--verify",revision+":"+file).strip()
+    if git("hash-object","--no-filters","--",file).strip()!=blob:
+        raise ValueError("File changed since this review")
+    data=path.read_bytes()
+    if int(line)>data.count(b"\n")+int(not data.endswith(b"\n")):raise ValueError("Line outside reviewed file")
+    return dict(path=str(path),revision=revision,line=int(line))
+
+
+
+def early_page(tree,key,row):
+    row["documents"]={}
+    if key:
+        directory=tree/key
+        for name in ("plan.md","design-comment.md"):
+            path=directory/name
+            if (path.resolve()==path and path.is_file() and path.stat().st_size<=512000):
+                row["documents"][name]=path.read_text(errors="replace")
+        def metadata(name):
+            path=directory/name
+            try:
+                if path.resolve()==path and path.is_file() and path.stat().st_size<=512000:
+                    value=json.loads(path.read_bytes())
+                    if isinstance(value,dict):return value
+            except (ValueError,OSError):pass
+            return {}
+        plan=metadata("plan.json")
+        profile=metadata("review-profile.json")
+        row["plan"]={k:plan[k] for k in ("preset","scope","design","critical_path")
+                     if isinstance(plan.get(k),(str,bool))}
+        row["profile"]=profile.get("name")
+        row["round"]=directory.name
+        for step in row.get("steps",[]):
+            name="plan.metrics.json" if step["name"]=="Plan" else "design.metrics.json"
+            metrics=metadata(name)
+            if not metrics:continue
+            step["saved"]=(directory/name).stat().st_mtime
+            for k in ("harness","attempts","cost"):
+                if k in metrics:step[k]=metrics[k]
+            usage=metrics.get("usage")
+            if isinstance(usage,dict):
+                step["tokens"]={k:usage[k] for k in ("input_tokens","output_tokens","cache_read_input_tokens",
+                    "cache_creation_input_tokens") if isinstance(usage.get(k),int)}
+    return row
+
+if argv==["jobs"] or (len(argv)==4 and argv[0]=="enqueue"):
+    sys.path.insert(0,str(here))
+    from review_options import jobs,enqueue
+    try:print(json.dumps(jobs(root) if argv==["jobs"] else enqueue(root,*argv[1:])))
+    except (ValueError,KeyError,TypeError,OSError,AttributeError) as e:sys.exit(str(e))
+elif argv[:1]==["run"]:
     # Run in this caller's environment with the normal workspace and gates.
     # Never forward a command from the dashboard to a more privileged process.
     sys.path.insert(0,str(here))
@@ -52,45 +153,108 @@ if argv[:1]==["run"]:
         entry=view/"runner/review-start.sh"
         os.execve(entry,[str(entry),*argv[1:]],dict(os.environ,WORKSPACE_ROOT=str(root)))
     except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
-elif argv and argv[0] in ("config","save-defaults","preview"):
+elif argv and argv[0] in ("config","save-defaults","preview","save-profile","profile"):
     sys.path.insert(0,str(here))
     from review_options import handle
     try:print(json.dumps(handle(root,*argv)))
     except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
-elif argv and argv[0]=="chat":
+elif len(argv)==4 and argv[0]=="source":
     sys.path.insert(0,str(here))
-    from review_chat import lookup
-    try:print(json.dumps(lookup(root,*argv[1:])))
-    except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
-elif argv==["live"]:
     api=runpy.run_path(str(here/"snapshot.py"))
-    rows=api["reviews"]()
-    for row in rows:
-        if row["active"] and row.get("path"):
-            try:
-                detail=json.loads(read(row["path"]))
-                row["phase"]=detail.get("phase")
-                row["jobs"]=[s for s in detail["stages"] if s["state"]=="running"]
-                row["failed"]=sum(s["state"] in ("died","stopped") for s in detail["stages"])
-                row["done"]=sum(s["state"] in ("done","cached") for s in detail["stages"])
-                row["count"]=len(detail["stages"])
-            except (OSError,ValueError,subprocess.CalledProcessError): pass
     try:
-        logs=json.loads(read("active-logs"))
-    except (OSError,ValueError,subprocess.CalledProcessError):
-        logs=[]
-    by_path={r["path"]:r for r in logs}
-    for row in rows:
-        if row["active"]:
-            by_path.pop(row.get("path"),None)
-    rows=[r for r in rows if r.get("path") not in by_path]
-    rows.extend(by_path.values())
-    rows.sort(key=lambda r:(r["active"],r["time"]),reverse=True)
-    print(json.dumps(dict(reviews=rows,decisions=list(api["pending"]()))))
-elif argv==['--help']:print(__doc__)
-elif len(argv)==1 and argv[0].startswith("projects/"):
-    detail=json.loads(read(*argv))
-    try:detail["setup"]=matching_setup(argv[0])
-    except (KeyError,TypeError,OSError,ValueError):detail["setup"]=None
-    print(json.dumps(detail))
+        tree,key,_,row=resolve_review(argv[1],api["workspaces"](),api,source=True)
+        print(json.dumps(source_location(tree,key,row,*argv[2:])))
+    except (KeyError,TypeError,AttributeError,OSError,subprocess.SubprocessError):
+        sys.exit("Reviewed file unavailable")
+    except ValueError as e:sys.exit(str(e))
+elif len(argv)>=2 and argv[0] in ("chat","conversation"):
+    sys.path.insert(0,str(here))
+    from review_chat import lookup,origin,transcript
+    from chat import messages
+    from collections import deque
+    api=runpy.run_path(str(here/"snapshot.py"))
+    tree,key,_,_=resolve_review(argv[1],api["workspaces"](),api)
+    if not key:sys.exit("Waiting for a review folder")
+    try:
+        info=lookup(tree,key,*argv[2:])
+        info.update(folder=str(tree),key=key)
+        if info["kind"] in ("external","focus"):
+            info["id"]=origin(tree,key)
+        if argv[0]=="conversation":
+            # Never attach a second writer to a session owned by another app.
+            sid=origin(tree,key)
+            file=transcript(tree,sid) if sid else None
+            if not file:sys.exit("No verified review conversation")
+            info["messages"]=list(deque(([role,text[:24000]] for role,text in messages("claude-code",file)
+                if role in ("user","assistant") and text.strip() and not text.lstrip().startswith(
+                    ("<system-reminder>","<local-command-","<command-name>","<task-notification>"))),maxlen=40))
+        print(json.dumps(info))
+    except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
+elif argv in (["live"],["runs"]) or (argv and argv[0].startswith(("early/","tree/","projects/"))):
+    api=runpy.run_path(str(here/"snapshot.py"))
+    trees=api["workspaces"]()
+    if argv in (["live"],["runs"]):
+        rows=[]
+        for prefix,tree in trees.items():
+            local=api["reviews"](tree)
+            try:
+                logs=json.loads(read("active-logs",tree=tree))
+            except (OSError,ValueError,subprocess.CalledProcessError):
+                logs=[]
+            by_path={r["path"]:r for r in logs}
+            for row in local:
+                if row["active"] and row.get("path"):
+                    by_path.pop(row["path"],None)
+                    try:
+                        detail=json.loads(read(row["path"],tree=tree))
+                        row["phase"]=detail.get("phase")
+                        row["jobs"]=[s for s in detail["stages"] if s["state"]=="running"]
+                        row["failed"]=sum(s["state"] in ("died","stopped") for s in detail["stages"])
+                        row["done"]=sum(s["state"] in ("done","cached") for s in detail["stages"])
+                        row["count"]=len(detail["stages"])
+                    except (OSError,ValueError,subprocess.CalledProcessError): pass
+            for row in [r for r in local if r.get("path") not in by_path]+list(by_path.values()):
+                if prefix:
+                    row["worktree"]=tree.name
+                    if row.get("path"):row["path"]=prefix+row["path"]
+                rows.append(row)
+        if argv==["runs"]:
+            # Full review browser includes linked worktrees and runs without a main log.
+            print(json.dumps([{
+                k:row[k] for k in ("path","run","name","title","worktree","time","active","stage","phase") if k in row
+            } for row in rows if row.get("path") or row.get("run")]))
+        else:
+            sys.path.insert(0,str(here))
+            from review_options import jobs,sidebar_jobs
+            sidebar_jobs(rows,jobs(root))
+            print(json.dumps(dict(reviews=api["latest"](rows),decisions=list(api["pending"]()))))
+    else:
+        tree,key,prefix,row=resolve_review(argv[0],trees,api)
+        if row:
+            if len(argv)!=1:sys.exit("Invalid early review request")
+            print(json.dumps({"next":prefix+key} if row.get("path") else early_page(tree,key,row)))
+            sys.exit()
+        if len(argv)==1 and not prefix and not (tree/key/"run-local.log").exists():
+            sys.path.insert(0,str(here))
+            from review_options import jobs
+            from review_chat import round_path
+            planned=next((j for j in jobs(root) if j.get("plan",{}).get("round")==key),None)
+            if planned and round_path(tree,key)==tree/key:
+                status="Needs decision" if planned["state"]=="decision" else "Ready to start"
+                row=dict(name=planned["target"],stage=status,active=False,roundKey=key,
+                         steps=[dict(name="Plan",state="done")])
+                print(json.dumps(early_page(tree,key,row)))
+                sys.exit()
+        if len(argv)>1:print(read(key,*argv[1:],tree=tree),end="")
+        else:
+            detail=json.loads(read(key,tree=tree))
+            if prefix:detail["worktree"]=tree.name
+            if detail.get("status")=="running":
+                for row in api["reviews"](tree):
+                    if row["active"] and row.get("path")==key:
+                        detail.update({k:row[k] for k in ("session","workers","agent") if k in row})
+                        break
+            try:detail["setup"]=matching_setup(key,tree)
+            except (KeyError,TypeError,OSError,ValueError):detail["setup"]=None
+            print(json.dumps(detail))
 else:print(read(*argv),end="")

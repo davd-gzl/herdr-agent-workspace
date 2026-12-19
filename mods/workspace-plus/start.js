@@ -61,13 +61,13 @@ export class Start {
     const folder = directory.startsWith(home()+"/") ? "~"+directory.slice(home().length) : directory;
     const rows = choices.map(([id, label], i) => {
       const icon = id === "vibe"
-        ? div().size(17).rounded(4).bg("#fa621a").text_color("#ffffff").font_semibold().text_size(12).flex().items_center().justify_center().child("M")
+        ? image("mods/workspace-plus/brands/mistral-color.svg").size(17)
         : id === "shell" ? svg("icons/shell.svg").size(17).text_color(t.muted)
         : image("icons/"+id+".svg").size(17);
-      return h_flex().id("launch-"+id).h(39).w_full().flex_none().gap(10).px(10).rounded(7)
+      return h_flex().id("launch-"+id).h(33).w_full().flex_none().gap(10).px(10).rounded(7)
         .items_center().cursor_pointer().hover(s=>s.bg(t.hover)).accessibility_label(label+" · "+(i+1))
         .on_click((_,cx)=>this.launch(i,cx))
-        .child(icon).child(div().flex_1().text_size(14).child(label))
+        .child(icon).child(div().flex_1().text_size(13).font_semibold().child(label))
         .child(div().w(23).h(21).rounded(5).bg(t.chrome).text_color(t.muted).text_size(12)
           .flex().items_center().justify_center().child(String(i+1)));
     });
@@ -80,8 +80,8 @@ export class Start {
       .on_mouse_down("left",()=>this.handle.focus())
       .items_center().justify_center().px(14)
       .child(v_flex().w_full().max_w(322).min_w(0).gap(2)
-        .child(div().px(10).text_size(19).font_semibold().child("New session"))
-        .child(div().px(10).pb(10).truncate().text_size(12).text_color(t.muted)
+        .child(div().px(10).text_size(17).font_semibold().child("New session"))
+        .child(div().px(10).pb(5).truncate().text_size(12).text_color(t.muted)
           .child((directory===home()?"~":folder)+(standalone()?"  ·  Local CLI permissions":"  ·  Workspace broker")))
         .children(rows));
   }

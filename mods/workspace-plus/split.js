@@ -15,8 +15,11 @@ function sessionPane(p){
 }
 function selected() {
   const s=spaces().find(s=>s.active);
-  const tab=s?.tabs.find(t=>t.active)?.id;
+  const active=s?.tabs.find(t=>t.active);
+  const tab=active?.id;
   const all=panes().filter(p=>p.tab===tab).map(sessionPane);
+  // Do not prune a saved split while Herdr is still attaching its panes.
+  if(all.length<active?.panes)return {tab,items:[],loading:true};
   const visible=all.some(p=>p.zoomed)?all.filter(p=>p.zoomed):all;
   // Shell-only tabs and tabs with non-terminal mods keep Herdr's native tab view.
   const chat=tab&&!s.machine&&visible.some(p=>names[p.app])&&visible.every(p=>/^t[a-z0-9]+$/.test(p.terminal));
@@ -53,7 +56,10 @@ function page(tab,items,existing,anchor,direction){
     if(addr){
       const p=byID.get(addr);
       byID.delete(addr);
-      return p?column(tab,p):null;
+      if(!p)return null;
+      const next=column(tab,p);
+      if(n.size)next.size=n.size;
+      return next;
     }
     const kids=(n?.children??[]).map(prune).filter(Boolean);
     return kids.length>1?{...n,children:kids}:kids[0]??null;
@@ -79,6 +85,7 @@ function page(tab,items,existing,anchor,direction){
   }
   return {id:"talk-"+tab,type:"row",children:root?[root]:[],divider};
 }
+export function canToggle(){return selected().items.length>0;}
 export function mode(){return view(layout())?.active?.startsWith("talk-")?"chat":"main";}
 const choiceKey="workspace.tabViews";
 function remember(tab,mode){
@@ -101,12 +108,12 @@ function matchesPage(existing,items){
 }
 export function followTab(owner,cx){
   if(shared("layout")!=="agent-workspace-plus")return;
-  const {tab,items}=selected();
-  if(owner.routing)return;
+  const {tab,items,loading}=selected();
+  if(owner.routing||loading)return;
   const current=view(layout());
   if(!current)return;
   if(!tab){
-    owner.signature=owner.lastPage=owner.waitingFor=owner.tab=null;
+    owner.signature=owner.waitingFor=owner.tab=null;
     const start=!spaces().some(s=>s.active&&s.machine)&&current.children.some(c=>c.id==="start");
     const child=start?"start":"main";
     if(current.active!==child)run("layout.select",{stack:current.id,child});
@@ -118,16 +125,11 @@ export function followTab(owner,cx){
   const zoomed=items.some(p=>p.zoomed);
   const signature=JSON.stringify([tab,choice,items.map(p=>[p.pane,p.terminal,p.app,p.zoomed])]);
   const visible=current.children.find(c=>c.id===current.active);
-  const stale=current.active!=="main" && (current.active!=="talk-"+tab || !matchesPage(visible,items));
-  if(owner.signature===signature&&!stale){
-    // The native chat's Show terminal action also selects this stack directly.
-    if(owner.lastPage!==current.active && items.length){
-      if(current.active==="main"||current.active==="talk-"+tab)
-        remember(tab,current.active==="main"?"main":"chat");
-    }
-    owner.lastPage=current.active;
-    return;
-  }
+  // Herdr can restore an older stack selection after our first tick.
+  // Only explicit actions change the persisted choice.
+  const target=items.length && choice!=="main"?"talk-"+tab:"main";
+  if(owner.signature===signature && current.active===target &&
+      (target==="main"||matchesPage(visible,items)))return;
   // Don't flash the terminal while an agent launcher is still a shell.
   const launching=pending&&!split.shell&&items.some(p=>!names[p.app]&&!collect(current.children.find(c=>c.id===current.active)).includes(p.terminal));
   if(owner.tab===tab && choice!=="main" && current.active==="talk-"+tab && (launching||!items.length)){
@@ -136,11 +138,9 @@ export function followTab(owner,cx){
   }
   owner.waitingFor=null;
   owner.tab=tab;
-  const target=items.length && choice!=="main"?"talk-"+tab:"main";
   const tree=JSON.parse(JSON.stringify(layout())), stack=view(tree);
   if(!stack)return;
   owner.signature=signature;
-  owner.lastPage=target;
   const existing=stack.children.find(c=>c.id===target);
   const prev=new Set(collect(existing));
   const zoomKey="workspace.beforeZoom."+tab;
@@ -152,12 +152,15 @@ export function followTab(owner,cx){
     stack.children=stack.children.filter(c=>c.id==="main"||c.id==="start"||(tabs.has(c.id)&&c.id!==target));
     const adding=pending && items.some(p=>!prev.has(p.terminal));
     const source=!zoomed && saved ? saved : existing;
-    stack.children.push(page(tab,items,source,adding?split.terminal:null,adding?split.direction:null));
+    const next=page(tab,items,source,adding?split.terminal:null,adding?split.direction:null);
+    stack.children.push(next);
     stack.active=target;
     owner.routing=true;
     cx.spawn(async cx=>{
       try {
-        if(selected().tab!==tab || shared("layout")!=="agent-workspace-plus" || shared(choiceKey)?.[tab]!==choice){owner.signature=null;return;}
+        const live=selected();
+        if(live.tab!==tab || !matchesPage(next,live.items) ||
+            shared("layout")!=="agent-workspace-plus" || shared(choiceKey)?.[tab]!==choice){owner.signature=null;return;}
         const result=await exec(home()+"/.local/bin/herdr-app",["do","layout.set",JSON.stringify({layout:tree})]);
         if(result.code!==0||!JSON.parse(result.stdout).ok)throw Error(result.stderr||result.stdout);
         const shell=items.find(p=>!names[p.app]&&p.focused);
@@ -221,13 +224,13 @@ function ringIcon(pct, color, trackColor) {
     .when(Boolean(arc), (el) => el.child(window.paint_path(arc, color).absolute().left(0).top(0).size(RING_SIZE)));
 }
 
-function usageCard(p,t,info,width){
+function usageCard(p,t,info,width,details){
   const snap=p.app==="vibe"?info?.usage:info?.usage??shared("chat.usageLimits2")?.[(p.app==="codex"?"codex":"claude")+"|"];
   const limits=snap?.limits;
   const meters=h_flex().gap(width<450?4:9).items_center().flex_none().text_size(11.5).text_color(t.muted);
   const stale=!snap?.fetchedAt||Date.now()-snap.fetchedAt>360000;
   const now=Date.now();
-  const compact=width<360||(width<495&&limits?.fiveHour&&limits?.sevenDay);
+  const compact=width<495||(width<635&&limits?.fiveHour&&limits?.sevenDay);
   let count=0;
   for(const [name,w] of [["5h",limits?.fiveHour],["Week",limits?.sevenDay],[limits?.other?.minutes?limits.other.minutes+"m":"Usage",limits?.other]]){
     if(!Number.isFinite(w?.pct))continue;
@@ -235,14 +238,21 @@ function usageCard(p,t,info,width){
     if(at&&at<=now)continue;
     const label=remaining(at,now);
     const ink=w.pct>=90?t.blocked:w.pct>=75?t.working:t.accent;
-    meters.child(h_flex().gap(4).items_center().when(width>=330,el=>el.child(ringIcon(w.pct,ink,t.border)))
+    details.push(name+" "+w.pct+"%"+(label?" · resets in "+label:""));
+    if(count && (width<345 || width<405&&p.status!=="idle"))continue;
+    meters.child(h_flex().gap(4).items_center().when(width>=450,el=>el.child(ringIcon(w.pct,ink,t.border)))
       .child(name).child(div().text_color(t.foreground).child(w.pct+"%"))
       .when(!!label&&!compact,el=>el.child("↻ "+label)));
     count++;
   }
   if(!count)return meters.child("Usage —");
+  if(stale)details.push("Cached");
   if(stale)meters.child("cached");
-  if(limits.budget)meters.child("$"+limits.budget.used.toFixed(2)+" / $"+limits.budget.limit);
+  if(limits.budget){
+    const budget="$"+limits.budget.used.toFixed(2)+" / $"+limits.budget.limit;
+    details.push(budget);
+    if(width>=600)meters.child(budget);
+  }
   if(info?.used!=null&&width>=(count===1?520:700))meters.child("Context "+(info.window?Math.round(info.used/info.window*100)+"%":Math.round(info.used/1000)+"k"));
   return meters;
 }
@@ -274,21 +284,27 @@ export function header(meta,t,owner){
       }else run(command,args);
     }).child(svg("mods/pane/"+icon+".svg").size(14));
   const hasUsage=p.app!=="vibe"||info?.usage?.source==="vibe";
+  const ink=p.status==="idle"?t.ansi2:t[p.status]??t.done;
+  const state=p.status==="idle"?"Ready":p.status==="blocked"?"Needs you":p.status==="working"?"Working":p.status||"";
+  const label=names[p.app]??"Agent";
+  const compact=width<320;
+  const details=[];
+  const usage=hasUsage?usageCard(p,t,info,width,details):null;
+  const hint=[...new Set([label,p.terminal,topic,ref?.text,state,cap?"$"+cap+" cap":"",...details].filter(Boolean))].join(" · ");
   const frame=v_flex().id("heading-"+p.pane)
     .on_hover((hovered,cx)=>{owner.hovered=hovered;cx.notify();})
     .on_mouse_down("right",(_,cx)=>{cx.stop_propagation();openOverlay({mod:"menu",kind:"popup",width:230,props:{tab:"pane",target:{pane,terminal:p.terminal}}});}).size_full()
     .on_size_change(({width},cx)=>{const w=width/settings().zoom;if(w!==owner.headWidth){owner.headWidth=w;cx.notify();}}).bg(t.background).text_size(12).text_color(t.foreground)
     .on_click(()=>{run("pane.focus",{pane:p.pane});setShared("workspace.focusChat",{address:p.terminal,until:Date.now()+1200});});
-  const heading=h_flex().w_full().h(28).px(8).bg(t.chrome).flex_none().items_center().gap(width<400?3:7)
-    .when(p.app!=="vibe",el=>el.child(image("icons/"+(p.app==="codex"?"codex":"claude")+".svg").size(14).flex_none()))
-    .when(p.app==="vibe",el=>el.child(div().size(14).rounded(4).bg("#fa621a").text_color("#ffffff").text_size(10).flex().items_center().justify_center().child("M")))
-    .child(div().min_w(0).flex_1().truncate().tooltip(ref?"Latest reference · "+ref.text:p.terminal+" · "+(topic||names[p.app]))
-      .child((names[p.app]??"Agent")+"  "+p.terminal+(topic?"    ·    "+topic:"")))
+  const heading=h_flex().w_full().h(28).px(compact?4:8).bg(t.chrome).flex_none().items_center().gap(compact?3:6)
+    .child(image(p.app==="vibe"?"mods/workspace-plus/brands/mistral-color.svg":"icons/"+(p.app==="codex"?"codex":"claude")+".svg").size(14).flex_none())
+    .child(div().min_w(0).max_w(90).truncate().font_semibold().tooltip(hint).child(label))
+    .child(div().min_w(0).flex_1().truncate().text_color(t.muted).tooltip(hint).child(topic||p.terminal))
     .when(!!cap,el=>el.child(div().text_color(t.muted).text_size(11).child("$"+cap+" cap").tooltip("Native per-run USD limit")))
-    .when(hasUsage,el=>el.child(usageCard(p,t,info,width)))
-    .child(div().size(6).flex_none().rounded_full().tooltip(p.status==="idle"?"Ready":p.status??"").bg(p.status==="idle"?t.ansi2:t[p.status]??t.done))
-    .when(p.status!=="idle",el=>el.child(div().text_color(t.muted).child(p.status==="blocked"?"Needs you":p.status??"")))
-    .when(width>400,el=>el.child(action("workspace-chrome/search","Search this chat",()=>setShared("workspace.focusChat",{address:p.terminal,search:true,until:Date.now()+1200}))));
+    .when(hasUsage&&width>=280,el=>el.child(div().min_w(0).max_w(Math.floor(width*.43)).overflow_hidden()
+      .child(usage)))
+    .child(div().size(6).flex_none().rounded_full().tooltip(state).bg(ink))
+    .when(p.status!=="idle",el=>el.child(div().text_color(p.status==="blocked"?t.blocked:t.muted).text_size(11.5).child(state)));
   const controls=h_flex().id("pane-tools-"+pane).w_full().h(24).pr(8).gap(5).flex_none()
     .bg(t.background).items_center().justify_end()
     .when(!!owner.hovered,el=>el
@@ -296,5 +312,6 @@ export function header(meta,t,owner){
       .child(button("ph-d-"+pane,"split-down","Split below","pane.split",{direction:"down",pane}))
       .child(button("ph-z-"+pane,p.zoomed?"unzoom":"zoom",p.zoomed?"Restore panes":"Zoom pane","pane.zoom",{pane}))
       .child(button("ph-x-"+pane,"close","Close pane","pane.close",{pane})));
+  heading.child(action("workspace-chrome/search","Search this chat",()=>setShared("workspace.focusChat",{address:p.terminal,search:true,until:Date.now()+1200})));
   return frame.child(heading).child(controls);
 }

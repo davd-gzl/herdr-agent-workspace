@@ -6,9 +6,11 @@ A compact desktop for inspecting agent work, speaking a draft and reviewing chan
 
 ## What you see
 
+**Every visible word must help the reader understand what happened, why it matters or what to do next.** State each fact once. Name each choice and put its consequence beside it. Keep the evidence one click away.
+
 Start in Standalone with local CLI permissions. The **Agent sessions** option in Settings → Look switches new local launches to Workspace and shows the approval inbox, reviews and budget controls. Keep existing terminals running when the setting changes.
 
-The 264 px sidebar holds spaces, agents, grouped permission requests and reviews. A 46 px tab strip sits over the workspace. Each agent has a 52 px chat header with its name and available usage data. A shell keeps its native header. The bottom action bar is 32 px high. The 300 px right panel opens for files, changes or a chat preview. Use the active theme for surfaces and text. Additions and confirmed findings are green. Deletions are red.
+The 264 px sidebar holds spaces, agents, grouped permission requests and reviews. A 46 px tab strip sits over the workspace. Each agent has a compact chat header with its name and available usage data. A shell keeps its native header. The bottom action bar is 32 px high. The 300 px review panel shows progress. Files, changes and chat previews share a separate pane. Use the active theme for surfaces and text. Additions and confirmed findings are green. Deletions are red.
 
 ## How it behaves
 

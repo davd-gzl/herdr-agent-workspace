@@ -54,6 +54,14 @@ assert.equal(topic([{kind:"user",text:"Check another thing"},{kind:"user",text:"
 assert.equal(topic([{kind:"user",text:"/ws:review "+ref},{kind:"user",text:"/ws:review plan owner/other#1"}]),"Plan · owner/other#1");
 assert.equal(topic([{kind:"user",text:"/ws:review "+ref,from:"remote"}]),"");
 const main=read("workspace-plus/main.js");
+const reviewChats=new Function("shared","panes",main.slice(main.indexOf("function reviewChats"),main.indexOf("function chatRound"))+";return reviewChats")(api.shared,api.panes);
+state["workspace.info.t1"]={topic:name};
+assert.deepEqual(reviewChats([],[]),[]);
+state["workspace.sandboxes"]={t1:{ready:true}};
+assert.equal(reviewChats([],[])[0].ref,ref);
+assert.deepEqual(reviewChats([{name:ref}],[]),[]);
+assert.deepEqual(reviewChats([],[{id:"new"}]),[]);
+delete state["workspace.sandboxes"];
 const chatRound=new Function("shared","spaces","panes",main.slice(main.indexOf("function chatRound"),main.indexOf("function action(key)"))+";return chatRound")(
   api.shared,()=>[{active:true,tabs:[{id:"chat",active:true}]}],()=>[{tab:"chat",terminal:"t1"}]);
 state["workspace.activeReviews"]=[{name:ref,path:"one"}];
@@ -68,7 +76,14 @@ assert.equal(chatRound(),null);
 
 const panel=load("review-panel");
 let reads=[],round,task;
-const readRound=async key=>{reads.push(key);return key==="live"?{reviews:round} : {status:"running",path:key};};
+const readRound=async key=>{
+  reads.push(key);
+  if(key.startsWith("early/")){
+    const row=round.find(r=>r.run===key.slice(6));
+    return row.path?{next:row.path}:row;
+  }
+  return key==="live"?{reviews:round} : {status:"running",path:key};
+};
 const {matching,ReviewPanel}=new Function("shared","readRound","setShared",panel+";return {matching,ReviewPanel}")(api.shared,readRound,api.setShared);
 const row={time:2,name:ref,path:"projects/example"}, req={refs:[ref],start:1000};
 round=[{...row,time:0},{...row,name:"other/repo#283"},row];
@@ -100,8 +115,116 @@ pane.refresh(cx);
 state["workspace.reviewPanel"]={refs:["other/repo#2"],start:3000};
 await task;
 assert.equal(pane.detail,null);
+const early={name:ref,run:"linked",active:true,stage:"Design judge",time:5};
+round=[early,{...early,run:"main"}];
+state["workspace.reviewPanel"]={run:"linked",refs:[ref]};
+pane.refresh(cx);
+await task;
+assert.equal(pane.row.run,"linked");
+assert.equal(pane.detail,null);
+round[0]={...early,path:"tree/linked/projects/example"};
+pane.refresh(cx);
+await task;
+assert.equal(pane.detail.path,round[0].path);
+assert.equal(state["workspace.reviewPanel"].path,round[0].path);
+assert.equal(matching(round,{run:"removed"}).length,0);
 const dialog=load("dialog");
 const {Dialog,judgeInfo,scanTitle}=new Function(dialog+";return {Dialog,judgeInfo,scanTitle}")();
+// A review can exist before the runner log and before a Herdr space exists.
+const clicks=new Map(),openedPages=[],copy=[];
+const widget=()=>{
+  let id;
+  const obj=new Proxy({},{get:(_,name)=>(value,callback)=>{
+    if(name==="when" && value)callback(obj);
+    if(name==="child"&&typeof value==="string")copy.push(value);
+    if(name==="id")id=value;
+    if(name==="on_click")clicks.set(id,value);
+    return obj;
+  }});
+  return obj;
+};
+const ui={...api,layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
+  h_flex:widget,v_flex:widget,div:widget,settings:()=>({}),phase};
+const Desk=new Function(...Object.keys(ui),load("main").replace("default class","class")+";return Desk")(...Object.values(ui));
+new Desk().reviewRows({},[{...early,title:"fix(core): handle missing values",active:false}],[],widget);
+clicks.get("review-0")();
+clicks.get("review-0-chat")();
+const Panel=new Function(...Object.keys(ui),"const uiFont=null;"+panel+";return ReviewPanel")(...Object.values(ui));
+const rendered=Object.create(Panel.prototype);
+rendered.token=JSON.stringify(state["workspace.reviewPanel"]={run:"linked"});
+rendered.row=early;
+rendered.render({});
+assert.equal(clicks.has("rp-reference"),false);
+clicks.get("rp-chat")();
+assert.deepEqual(openedPages,[
+  ["detail","early/linked"],["detail","early/linked","Plan",{openChat:true}],
+  ["detail","early/linked","Plan",{openChat:true}]
+]);
+clicks.get("rp-full")();
+assert.deepEqual(openedPages.pop(),["detail","early/linked","Plan",undefined]);
+
+const fullApi={...ui,theme:()=>({}),svg:widget,elapsed:()=>"2m",dayMonth:()=>"01/01",
+  TextView:{markdown:widget,html:widget}};
+const {reviewData,reviewList,stageGroups,decisionChoices,Full}=new Function(...Object.keys(fullApi),
+  dialog+";return {reviewData,reviewList,stageGroups,decisionChoices,Full:Dialog}")(...Object.values(fullApi));
+const fixture=reviewData({...early,stage:"Design judge ended",active:false,title:"Example",round:"1-test",
+  documents:{"plan.md":"**Options:**\n1. **First** Check this.","design-comment.md":"Verdict: COMMENT"},
+  steps:[{name:"Plan",state:"done",cost:1},{name:"Design judge",state:"done",cost:2}]});
+assert.equal(fixture.recordedUSD.amount,3);
+assert.deepEqual(stageGroups(fixture).map(([key])=>key),["Plan","Design"]);
+const sheet=Object.assign(Object.create(Full.prototype),{p:{},path:"early/linked",page:"Plan",data:fixture});
+clicks.clear();
+sheet.detail();
+assert.ok(copy.includes("Design review draft · COMMENT"));
+assert.ok(!clicks.has("node-2")&&!clicks.has("section-Findings")&&!clicks.has("section-Bounds"));
+clicks.get("node-0")({},cx);
+assert.equal(sheet.page,"Workflow");
+assert.equal(sheet.selected,"Plan");
+clicks.get("node-1")({},cx);
+assert.equal(sheet.file,"design-comment.md");
+assert.equal(sheet.body,"Verdict: COMMENT");
+for(const [i,page] of ["Plan","Workflow","Configuration","Artifacts"].entries()){
+  const key=String(i+1);
+  sheet.p.screen="detail";
+  sheet.key({key,modifiers:{}},{...cx,stop_propagation(){}});
+  assert.equal(sheet.page,page);
+  sheet.detail();
+}
+assert.equal(sheet.page,"Artifacts");
+const all=reviewList({list:[{id:ref,path:row.path,updated:1}]},[row,early],"",0);
+assert.equal(all.length,2);
+assert.equal(all[0].path,"early/linked");
+assert.equal(reviewList({list:[]},[early],"#283",7,5000).length,1);
+assert.deepEqual(reviewList({list:[]},[early],"unrelated",0),[]);
+assert.deepEqual(reviewList({list:[]},[early],"",7,9*86400000),[]);
+const localChat={...ui,home:()=>"/home/example",closeOverlay:()=>{},standalone:()=>false,
+  exec:async(_,args)=>({code:0,stdout:JSON.stringify(args[0]==="chat"?{kind:"external",id:"original",key:"projects/sample"}:
+    {kind:"external",id:"original",key:"projects/sample",messages:[["assistant","Sample"]]})})};
+const ChatDialog=new Function(...Object.keys(localChat),dialog+";return Dialog")(...Object.values(localChat));
+const review=Object.assign(Object.create(ChatDialog.prototype),{path:"early/linked",data:{roundKey:"projects/sample"}});
+const before=calls.length;
+review.findChat(cx,true);
+await task;
+assert.equal(calls.length,before);
+assert.equal(review.conversation.messages[0][1],"Sample");
+const focusApi={...localChat,panes:()=>[{tab:"review",terminal:"t1",pane:"p1"},{tab:"review",zoomed:true,pane:"p2"}],
+  exec:async(_,args)=>({code:0,stdout:JSON.stringify(args[0]==="chat"?
+    {kind:"focus",id:"original",key:"projects/sample",terminal:"t1"}:{documents:{"design-comment.md":"Text"}})})};
+const FocusDialog=new Function(...Object.keys(focusApi),dialog+";return Dialog")(...Object.values(focusApi));
+const focusReview=Object.assign(Object.create(FocusDialog.prototype),{p:{},path:"early/linked",data:{roundKey:"projects/sample"}});
+state["workspace.tabViews"]={review:"main"};
+focusReview.post={file:"design-comment.md",body:"Changed",ai:true};
+focusReview.findChat(cx,true);
+await task;
+assert.equal(state["workspace.preparePost"],undefined);
+assert.match(focusReview.chatError,/Draft changed/);
+focusReview.post={file:"design-comment.md",body:"Text",ai:true};
+focusReview.findChat(cx,true);
+await task;
+assert.deepEqual(calls.slice(before),[["pane.zoom",{pane:"p2"}],["pane.focus",{pane:"p1"}]]);
+assert.equal(state["workspace.tabViews"].review,"chat");
+assert.equal(state["workspace.preparePost"].id,"original");
+assert.equal(state["workspace.preparePost"].ai,true);
 const {judgeCounts}=await import("../adapters/findings.mjs");
 const jobs=["first.ts+1:6","next.ts+1:2-2","next.ts+1:2-2:second","first.ts+1:6:settle","first.ts+1:6:more","third.ts:A-lines"]
   .map(label=>({kind:"judge",label:"judge:"+label+"@example",name:label}));
@@ -119,7 +242,11 @@ const related={file:"src/main.ts",line:1,summary:"Timeout expires",origin:"follo
 const match=judgeInfo(batch,{candidateContext:[related,related,{...related,origin:"finder",summary:"Different job"},
   {...related,file:"src/dep.ts",line:22},{...related,file:"src/other.ts"}],
   findings:[{judges:[{label:"judge:main.ts+1:2"}]}]});
-assert.equal(match.role,"Follow-up");
+assert.equal(match.role,"Judge");
+assert.equal(match.source,"Follow-up");
+const reflected=judgeInfo({...batch,wave:"reflect"},{});
+assert.equal(reflected.role,"Judge");
+assert.equal(reflected.source,"Reflect");
 assert.equal(match.scope,"main.ts +1 file");
 assert.equal(match.related.length,2);
 assert.equal(match.linked.length,0);
@@ -189,7 +316,11 @@ for(const stage of ["Find","Reflect","Judge"]){
 view.openStage("Plan",r,cx);
 assert.equal(view.page,"Plan");
 assert.equal(view.filter,null);
-view.openStage("Draft",r,cx);
+assert.deepEqual(stageGroups(r).map(([title])=>title),["Find","Reflect","Judge"]);
+view.openStage("Draft",{...r,stages:[{kind:"draft",label:"writing"}]},cx);
+assert.equal(view.page,"Workflow");
+assert.equal(view.selected,"writing");
+view.openStage("Draft",{...r,files:["draft-one.md","draft-two.md"]},cx);
 assert.equal(view.page,"Artifacts");
 assert.equal(view.filter.title,"Draft");
 let opened;
@@ -207,4 +338,402 @@ for(const kind of ["claude","codex","vibe"]){
   composer.width=414;
   assert.equal(composer.composerModel().split,true);
 }
-console.log("Review launch, phase, chat ownership and responsive composer checks passed");
+const {blocks,codeHtml,draftFile,draftParts}=new Function(dialog+";return {blocks,codeHtml,draftFile,draftParts}")();
+assert.equal(draftFile("design-comment.md"),true);
+assert.equal(draftFile("report.md"),false);
+assert.equal(draftFile("../comment.md"),false);
+assert.equal(codeHtml("<a>\n  x"),"&lt;a&gt;<br>&nbsp;&nbsp;x");
+const example=blocks("**Problem:** Example\n\n<details><summary>Steps</summary>\n~~~go\n  x\n~~~\n</details>");
+assert.equal(example[0].title,"Problem:");
+assert.equal(example[2].summary,"Steps");
+assert.equal(blocks(example[2].body)[0].code,"  x");
+const ReviewEditor=new Function("InputState",load("editor")+";return ReviewEditor")({new:()=>({on(){}})});
+const testCfg={defaults:{},models:{one:{lead:true,model:"example",harness:"claude"}},efforts:{},
+  plans:{"":{},small:{orchestrator:{key:"one"}}}};
+const formCx={...cx,timer:{after:(_,fn)=>fn(formCx)}};
+const editor=new ReviewEditor(formCx,async cmd=>cmd==="config"?testCfg:{args:[]},true);
+await task;
+assert.equal(editor.page,"Advanced");
+assert.equal(editor.validated(false),null);
+assert.match(editor.problem,/lead/);
+editor.run.effort="medium";
+editor.profile("small",formCx);
+await task;
+assert.deepEqual(editor.validated(false),{profile:"small"});
+editor.run.stages={review_finder:{key:"one"}};
+editor.profile("small",formCx);
+assert.equal(editor.run.stages.review_finder.key,"one");
+editor.set("head","a".repeat(40),formCx);
+await task;
+assert.equal(editor.validated(true),null);
+assert.ok(editor.validated(false));
+const startCalls=[];
+const startApi={...localChat,openProgress:()=>{},followReview:()=>{},run:(...args)=>startCalls.push(args)};
+const StartReview=new Function(...Object.keys(startApi),dialog+";return Dialog")(...Object.values(startApi));
+const testReview=Object.assign(Object.create(StartReview.prototype),{query:ref,p:{},editor});
+testReview.start("plan",ref,false);
+assert.equal(startCalls[0][0],"space.new");
+assert.equal(startCalls[0][1].argv.at(-3),"plan");
+// Both single-PR choices leave the active chat alone. A saved plan pins its revision.
+{
+  const options={profile:"opus",head:"a".repeat(40),scope:"full"};
+  const sent=[];
+  const build=()=>Object.assign(Object.create(StartReview.prototype),{
+    query:ref,p:{},editor:{cfg:{prefill:true},validated:()=>options},
+    enqueue:(...args)=>sent.push(args.slice(0,3))
+  });
+  build().start("plan",ref,false,formCx);
+  const saved=build();
+  saved.p.job={state:"ready",target:ref,plan:{head:options.head}};
+  saved.start("review",ref,false,formCx);
+  saved.start("plan",ref,false,formCx);
+  saved.p.job.plan.head="f".repeat(40);
+  saved.start("review",ref,false,formCx);
+  assert.deepEqual(sent,[["prefill",ref,options],["review",ref,options]]);
+  assert.equal(startCalls.length,1);
+}
+// A saved profile is reusable. Targets and checkout-specific inputs stay in the open review.
+let profileRecord;
+const con={...formCx,spawn:fn=>{task=fn(con);}};
+const inputMock={new:()=>({on(){},value(){return "Full check";}})};
+const Editor=new Function("InputState",load("editor")+";return ReviewEditor")(inputMock);
+const cfg={...testCfg,defaults:{profile:"small"},savedProfiles:{}};
+const setup=new Editor(con,async (cmd,raw)=>{
+  if(cmd==="config")return cfg;
+  if(cmd==="save-profile")profileRecord=JSON.parse(raw);
+  return {args:[]};
+},false);
+await task;
+setup.set("scope","full",con);
+setup.set("estimate","20",con);
+setup.set("head","b".repeat(40),con);
+await task;
+setup.naming=true;
+assert.equal(setup.validated(false),null);
+setup.createProfile(con);
+await task;
+assert.deepEqual(profileRecord,{name:"Full check",options:{profile:"small",scope:"full",estimate:"20"}});
+assert.deepEqual(setup.saved,{profile:"small"});
+setup.set("scope","lean",con);
+setup.profile("saved:Full check",con);
+await task;
+assert.equal(setup.validated(false).scope,"full");
+assert.equal(setup.validated(false).head,"b".repeat(40));
+setup.tab="defaults";
+setup.profile("saved:Full check",con);
+await task;
+setup.save(con);
+await task;
+assert.deepEqual(setup.saved,profileRecord.options);
+assert.equal(setup.run.head,"b".repeat(40));
+setup.set("scope","lean",con);
+assert.equal(setup.profiles["Full check"].scope,"full");
+const modelIcons=new Function("image","svg","theme",load("editor")+";return modelIcon")(s=>s,
+  s=>({text_color:()=>s}),()=>({}));
+assert.match(modelIcons("mistral-large"),/mistral-color/);
+assert.match(modelIcons("zai-glm"),/zai/);
+assert.match(modelIcons("deepseek-v4"),/deepseek/);
+assert.equal(modelIcons("example"),null);
+const postDraft=new Function("shared","setShared","sessionOf","machineOf","cx",
+  chat.slice(chat.indexOf('      const draft=shared("workspace.preparePost")'),chat.indexOf('      const request=shared("workspace.focusChat")')));
+const form={t:{kind:"claude"},sessionResolved:true,chatVisible:()=>true,terminalId:"t1",input:{focus(){},value:()=>"",set_value:s=>{form.value=s;}}};
+for(const ai of [true,false]){
+  state["workspace.preparePost"]={id:"s",address:"t1",file:"design-comment.md",key:"projects/example/reviews/1-task/1-abcdef0",ai,until:Date.now()+5000};
+  form.value=null;
+  postDraft.call(form,api.shared,api.setShared,()=>"wrong",()=>null,cx);
+  assert.equal(form.value,null);
+  postDraft.call(form,api.shared,api.setShared,()=>"s",()=>null,cx);
+  assert.equal(form.value,"/ws:post "+(ai?"ai ":"")+"projects/example/reviews/1-task/1-abcdef0/design-comment.md");
+  assert.equal(state["workspace.preparePost"],null);
+}
+assert.deepEqual(reviewList({list:[]},[{...early,title:"round 28"}],"#28",0),[]);
+assert.equal(draftParts("# Unstructured draft"),null);
+const header="# Review: [#1](link)\nEvent: COMMENT\nVerdict: COMMENT. Check this.\nModel: example\nCommit: abc\n";
+assert.deepEqual(draftParts(header+"\n## Body\n\nText"),{verdict:"**COMMENT** Check this.",body:"Text"});
+assert.match(draftParts(header+"Overview: [summary](link)\nRound: 3").body,/\[summary\]\(link\)/);
+assert.ok(clicks.has("section-Plan"));
+clicks.clear();
+sheet.data={...fixture,documents:null,findings:[{index:0,title:"Example",judges:[],state:"CONFIRMED"}]};
+sheet.page="Findings";
+sheet.item=0;
+sheet.detail();
+assert.ok(clicks.has("node-1"));
+clicks.get("section-Findings")({},cx);
+assert.equal(sheet.item,null);
+sheet.data={...sheet.data,stages:[{kind:"judge",wave:"reflect",state:"done",name:"main.ts:2",label:"judge:main.ts:2"}]};
+sheet.select("Plan",cx);
+copy.length=0;
+sheet.detail();
+assert.ok(copy.includes("Overview")&&copy.includes("1")&&!copy.includes("1  Plan"));
+sheet.data.setup={tables:[{columns:["Stage","Model"],rows:[["Finder","sample-model"]]}]};
+copy.length=0;sheet.detail();
+assert.ok(copy.includes("Planned assignments")&&copy.includes("sample-model"));
+clicks.get("table-0")({},cx);
+copy.length=0;sheet.detail();
+assert.ok(!copy.includes("sample-model"));
+clicks.get("verdict-CONFIRMED")({},cx);
+assert.equal(sheet.state,"CONFIRMED");
+assert.equal(sheet.page,"Findings");
+clicks.get("node-0")({},cx);
+copy.length=0;
+sheet.detail();
+assert.ok(copy.includes("Origin")&&copy.includes("Reflect")&&!copy.includes("Reflection"));
+sheet.wide=true;
+sheet.select("Bounds",cx);
+sheet.data.bounds=[{file:"src/file.js",line:1,guards:"Rule",reports:[{finder:1,settled_by:"Recorded proof"}]}];
+copy.length=0;sheet.detail();
+assert.ok(copy.includes("Recorded proof"));
+clicks.get("bound-0")({},cx);copy.length=0;sheet.detail();
+assert.ok(!copy.includes("Recorded proof"));
+sheet.select("Workflow",cx);
+sheet.data.stages=[25,undefined,10400].map((n,i)=>({name:"task"+i,kind:"find",state:"done",label:"find:"+i,output_tokens:n}));
+sheet.detail();
+for(const expected of [["task2","task0","task1"],["task0","task2","task1"],["task0","task1","task2"]]){
+  clicks.get("sort-output_tokens")({},cx);
+  copy.length=0;sheet.detail();
+  assert.deepEqual(copy.filter(x=>/^task\d$/.test(x)),expected);
+  assert.ok(copy.includes("10.4k")&&copy.includes("Tokens in"));
+}
+const linkedRound=(name,path)=>({name,path:"tree/t/projects/p/reviews/"+path,worktree:"t",time:5});
+const group=reviewList({list:[]},[linkedRound("org/p#12","12-slug/1-aaa"),linkedRound("org-p-12","12-slug/2-bbb"),linkedRound("org-p-12","12-other/1-ccc")],"#12",0);
+assert.deepEqual(group.map(r=>r.id),["org/p#12","org/p#12"]);
+sheet.data={...fixture,status:"Needs decision",documents:{"plan.md":"**Problem:** Example.\n**Options:**\n1. **First** Check this.\n2. **Second** Keep it.\n**Your call:** which option? Context."}};
+sheet.select("Plan",cx);
+copy.length=0;sheet.detail();
+assert.ok(copy.includes("Which option?")&&copy.includes("First")&&copy.includes("Second"));
+assert.ok(copy.includes("Problem:"));
+clicks.get("reason-"+sheet.path)({},cx);
+copy.length=0;sheet.detail();
+assert.ok(!copy.includes("Problem:"));
+assert.equal(copy.filter(x=>x==="First").length,1);
+// Choices must make sense before the reader sees any numbered references.
+const plan=[
+  "**Options:**","1. **Retry on failure (my pick).** Retry once.","  - **Test:** Simulate a timeout.",
+  "2. **Stop immediately.** Return the error.","3. **Ask first.** Pause.",
+  "**Your call:** should we raise option 1 with the author, or accept option 2 and continue the review? Your standing note is to stop early, which favors option 2."
+].join("\n");
+const parsed=decisionChoices(plan);
+assert.equal(parsed.options[0].notes,"- **Test:** Simulate a timeout.");
+assert.equal(parsed.options[1].effect,"Return the error.");
+assert.ok(parsed.options[0].pick);
+assert.equal(parsed.options[1].preference,"stop early");
+assert.equal(parsed.options[2].action,undefined);
+assert.equal(decisionChoices(plan.replace("2. **Stop","1. **Stop")),null);
+for(const other of ["accept option 1","accept option 9","reject option 2"]){
+  const fallback=decisionChoices(plan.replace("accept option 2",other));
+  assert.ok(fallback.question.includes(other)&&!fallback.options.some(o=>o.action));
+}
+function checkChoices(){
+  copy.length=0;
+  sheet.detail();
+  for(const label of ["Retry on failure","Stop immediately","Ask first","Discuss with the author","Continue the review"]){
+    assert.equal(copy.filter(x=>x===label).length,1,label);
+  }
+  assert.ok(!copy.some(x=>/option \d/i.test(x)));
+}
+sheet.data.documents["plan.md"]=plan;
+sheet.closedDetails.clear();
+checkChoices();
+sheet.wide=false;
+checkChoices();
+sheet.wide=true;
+const evidencePlan="**Concern:**\n- **Retry may repeat a write.** Check the sequence.\n\n"+plan+
+  "\n\n**For the session:**\n- **Toolchain:** Local build.";
+sheet.data.documents={"plan.md":evidencePlan,"design-comment.md":"Verdict: REQUEST CHANGES. Check retry safety."};
+copy.length=0;sheet.detail();
+assert.equal(copy.filter(x=>x==="Design review draft · REQUEST CHANGES").length,1);
+assert.ok(copy.includes("Retry may repeat a write.")&&!copy.includes("Toolchain"));
+assert.ok(copy.includes("Test")&&!copy.includes("Evidence and review settings"));
+clicks.get("choices-"+sheet.path+"-1")({},cx);
+copy.length=0;sheet.detail();
+assert.ok(!copy.includes("Test"));
+sheet.select("Configuration",cx);
+copy.length=0;sheet.detail();
+assert.ok(copy.includes("Toolchain")&&!copy.includes("Retry may repeat a write."));
+sheet.select("Plan",cx);
+// Keep all four token measures separate and exclude reused jobs from the total.
+const sampleUsage={input_tokens:0,output_tokens:2345,cache_read_input_tokens:410000,cache_creation_input_tokens:12533};
+sheet.data={...fixture,documents:null,config:{...fixture.config,settings:[{key:"preset",value:"full"}]},
+  stages:[{...sampleUsage,state:"done",kind:"find",label:"find-a",name:"First task"},
+    {state:"done",kind:"find",label:"find-b",name:"Second task"},
+    {...sampleUsage,state:"cached",kind:"find",label:"find-c",name:"Reused"}],
+  findings:[{state:"CONFIRMED",index:1,band:"Note"},{state:"PLAUSIBLE",index:2,title:"Check retry"}]};
+copy.length=0;sheet.detail();
+for(const value of ["0","2.3k","410k","12.5k","Tokens · 1/2 jobs","Verify #2","Confirmed"])assert.ok(copy.includes(value),value);
+assert.ok(copy.indexOf("Preset")>=0&&copy.indexOf("Preset")<copy.indexOf("Confirmed"));
+assert.ok(copy.includes("Note × 1")&&!copy.includes("Findings by verdict"));
+clicks.get("verify-2")({},cx);
+assert.equal(sheet.item,2);
+sheet.select("Workflow",cx);
+copy.length=0;sheet.detail();
+assert.ok(copy.includes("Cache read")&&copy.includes("Cache write"));
+assert.ok(clicks.has("sort-cache_read_input_tokens")&&clicks.has("sort-cache_creation_input_tokens"));
+sheet.select("Artifacts",cx);
+sheet.data.files=["claims.md","comment_sample.md","report.md","report.md","other.md"];
+copy.length=0;sheet.detail();
+assert.deepEqual(copy.filter(k=>["Report","Review draft","claims.md","other.md"].includes(k)),["Report","Review draft","claims.md","other.md"]);
+const openFile=sheet.readFile;
+sheet.readFile=f=>opened=f;
+clicks.get("comment_sample.md")({},cx);
+assert.equal(opened,"comment_sample.md");
+sheet.readFile=openFile;
+const jobStatus=new Function(...Object.keys(fullApi),dialog+";return jobStatus")(...Object.values(fullApi));
+const panelUI={...ui,jobStatus,decisionChoices,reviewData,stageGroups,taskName:()=>"",tokens:n=>String(n),workflow:widget,elapsed:()=>"2m",uiFont:null};
+const Side=new Function(...Object.keys(panelUI),panel+";return ReviewPanel")(...Object.values(panelUI));
+const side=Object.assign(Object.create(Side.prototype),{token:JSON.stringify(state["workspace.reviewPanel"]={run:"linked"}),row:{
+  ...early,active:false,stage:"Needs decision",documents:{"plan.md":"**Your call:** which option? Context."},
+  steps:[{name:"Plan",state:"done",tokens:{input_tokens:22,output_tokens:700}}]}});
+clicks.clear();copy.length=0;side.render({});
+assert.ok(copy.includes("Which option?")&&copy.includes("22 in · 700 out"));
+assert.equal(copy.filter(x=>x==="Plan").length,1);
+side.row.steps.push({name:"Design judge",state:"done"});
+copy.length=0;side.render({});
+assert.deepEqual(copy.filter(x=>["Plan","Design"].includes(x)),["Plan","Design"]);
+side.row.documents["plan.md"]=plan;
+copy.length=0;side.render({});
+assert.ok(copy.includes("Retry on failure")&&copy.includes("Continue the review"));
+assert.ok(!copy.some(x=>/option \d/i.test(x)));
+side.detail={...fixture,documents:null,status:"report",stages:[
+  {kind:"find",label:"find-a",state:"done"},{kind:"find",label:"find-b",state:"done"},
+  {kind:"reflect",label:"reflect",state:"done"},{kind:"draft",label:"draft",state:"done"}
+]};
+copy.length=0;side.render({});
+assert.deepEqual(copy.filter(x=>["Find","Reflect","Draft"].includes(x)),["Find","Reflect","Draft"]);
+assert.ok(!copy.includes("Done"));
+side.detail.status="running";
+side.detail.stages[1].state="running";
+side.detail.stages[2].state="stopped";
+side.detail.stages[3].state="died";
+copy.length=0;side.render({});
+assert.deepEqual(copy.filter(x=>["Running","Done","Stopped","Failed"].includes(x)),["Running","Stopped","Failed"]);
+side.error="Offline";
+copy.length=0;side.render({});
+assert.ok(!copy.includes("Running")&&copy.includes("Unknown"));
+const workflowGraph=new Function(...Object.keys(fullApi),dialog+";return workflow")(...Object.values(fullApi));
+const sample={files:[],stages:["done","running","done","stopped"].map(state=>({state,kind:"find"}))};
+copy.length=0;workflowGraph(sample,()=>{},{},true);
+assert.deepEqual(copy,["Find"]);
+copy.length=0;workflowGraph(fixture,()=>{},{},true);
+assert.deepEqual(copy,["✓","Plan","✓","Design"]);
+copy.length=0;workflowGraph(sample,()=>{},{error:"Offline"},true);
+assert.deepEqual(copy,["Find"]);
+side.detail=null;
+side.error=null;
+clicks.clear();side.render({});
+assert.ok(!clicks.has("rp-findings")&&!clicks.has("rp-Bounds")&&clicks.has("rp-Configuration"));
+const narrow={...ui,layout:()=>({id:"review-progress",hidden:false})};
+const paths=[];
+const routing={...narrow,standalone:()=>false,show:(...args)=>paths.push(args)};
+const navigate=new Function(...Object.keys(routing),load("main").replace("default class","class")+";return action")(...Object.values(routing));
+state["workspace.liveRound"]="other/review";
+for(const key of ["timeline","findings","bounds","read"])navigate(key);
+assert.deepEqual(paths,["Workflow","Findings","Bounds","Read"].map(page=>["detail","early/linked",page]));
+const Sidebar=new Function(...Object.keys(narrow),load("main").replace("default class","class")+";return Desk")(...Object.values(narrow));
+new Sidebar().reviewRows({},[{...early,active:false}],[],widget);
+assert.ok(!clicks.has("review-0-chat")&&clicks.has("rp-chat"));
+{
+  const launches=[],requests=[],ranges=[];
+  const target={path:"/review folder/head/a file.py",line:3,revision:"a".repeat(40)};
+  let reply=target,job,released=0;
+  const context={notify(){},spawn(fn){job=fn(context);}};
+  const mocks={
+    home:()=>"/home/test",theme:()=>({}),settings:()=>({}),
+    exec:async (cmd,args)=>{
+      if(cmd==="code")launches.push(args);
+      else requests.push(args);
+      return {code:0,stdout:JSON.stringify(reply)};
+    },
+    readTextFile:async path=>{assert.equal(path,target.path);return "zero\none\nhere\nlast";},
+    EditorState:{new:opts=>{
+      assert.ok(opts.readonly);
+      return {set_selected_range:r=>ranges.push(r),release:()=>released++};
+    }}
+  };
+  const {openLocation,openInCode,closeSource}=new Function(...Object.keys(mocks),
+    dialog+";return {openLocation,openInCode,closeSource}")(...Object.values(mocks));
+  const view={path:"early/run"},ref={file:"a file.py",line:3};
+  openLocation(view,ref,context);
+  await job;
+  assert.deepEqual(ranges,[{start:9,end:13}]);
+  assert.equal(launches.length,0);
+  openInCode(view,view.source,context);
+  openInCode(view,view.source,context);
+  await job;
+  assert.deepEqual(requests,Array(2).fill(["source",view.path,ref.file,"3"]));
+  assert.deepEqual(launches,[["--goto",target.path+":3"]]);
+  for(const changed of [{line:4},{path:"/different"},{revision:"b".repeat(40)}]){
+    reply={...target,...changed};
+    openInCode(view,view.source,context);
+    await job;
+    assert.match(view.source.error,/changed/);
+  }
+  reply=target;
+  openInCode(view,view.source,context);
+  closeSource(view);
+  await job;
+  assert.equal(released,1);
+  assert.equal(launches.length,1);
+  openLocation(view,ref,context);
+  closeSource(view);
+  await job;
+  assert.equal(ranges.length,1);
+}
+
+// Folding inherited roles never rewrites a profile or an individual override.
+{
+  const controls=new Map(),labels=[];
+  function element(){
+    let id;
+    const widget=new Proxy({}, {get:(_,key)=>(arg,fn)=>{
+      if(key==="id")id=arg;
+      if(key==="on_click"&&id)controls.set(id,arg);
+      if(key==="when"&&arg)fn(widget);
+      return widget;
+    }});
+    return widget;
+  }
+  const libs={div:element,v_flex:element,h_flex:element,svg:element,image:element,
+    theme:()=>({}),Popover:{new:element},Textarea:{new:element}};
+  const {ReviewEditor,assignment}=new Function(...Object.keys(libs),
+    load("editor")+";return {ReviewEditor,assignment}")(...Object.values(libs));
+  const profile={orchestrator:{key:"one",effort:"high"}};
+  const cfg={...testCfg,plans:{"":{},sample:profile},lines:100,bundles:{standard:1},angles:{}};
+  const form=Object.assign(Object.create(ReviewEditor.prototype),{
+    cfg,run:{profile:"sample"},saved:{profile:"sample"},tab:"run",page:"Coverage",names:{},profiles:{}
+  });
+  const ui={button:element,line:element,muted:element,text:s=>{labels.push(s);return element();},
+    fill:element,scroll:element,paragraph:element,mic:element};
+  function render(){
+    labels.length=0;controls.clear();
+    form.render({query:""},null,false,true,ui);
+  }
+  render();
+  assert.ok(controls.has("lead-stages")&&!labels.includes("Plan")&&!labels.includes("Draft"));
+  controls.get("lead-stages")(null,cx);
+  render();
+  assert.ok(labels.includes("Plan")&&labels.includes("Draft"));
+  controls.get("lead-stages")(null,cx);
+  assert.deepEqual(form.run,form.saved);
+  form.run.stages={review_planner:{key:"one",effort:"medium"}};
+  render();
+  assert.ok(!controls.has("lead-stages")&&labels.includes("Plan"));
+  assert.equal(assignment(cfg,form.run,"review_planner").effort,"medium");
+  assert.equal(assignment(cfg,form.run,"review_drafter").effort,"high");
+  delete form.run.stages;
+  profile.review_drafter={key:"one",effort:"high"};
+  render();
+  assert.ok(!controls.has("lead-stages")&&labels.includes("Draft"));
+}
+
+{
+  const plan={scope:"lean",width:"wide",cost:6,round:"projects/repo/reviews/283/1-aaaaaaaaa"};
+  const job={state:"ready",target:ref,updated:8000,plan};
+  const stats={list:[{id:ref,path:plan.round,updated:7000}]};
+  const rows=reviewList(stats,[],"",0,9000,[job]);
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].status,"Ready to start");
+  assert.equal(rows[0].job.plan.cost,6);
+  assert.equal(reviewList({list:[]},[],"#28",0,9000,[job]).length,0);
+  assert.equal(reviewList({list:[]},[],"",0,9000,[{...job,state:"planning"}])[0].active,true);
+}
+console.log("Review navigation, evidence, sorting, archive grouping, launch, chat and responsive composer checks passed");
