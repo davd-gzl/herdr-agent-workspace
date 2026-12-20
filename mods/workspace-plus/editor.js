@@ -42,7 +42,7 @@ function roles(cfg,o){
   const r=cfg.plans[o.profile||""]?.[cross]?.roles||[];
   return o.extra?"both":o.roles||(r.length===2?"both":r[0]||"off");
 }
-function modelIcon(model){
+export function modelIcon(model){
   const id=model.toLowerCase().split("/").pop();
   if(/^(claude|opus|sonnet|haiku)/.test(id))return image("icons/claude.svg");
   if(/^(gpt|codex|o[1-9])/.test(id))return image("icons/codex.svg");
@@ -250,12 +250,12 @@ export class ReviewEditor{
       if(job.state==="ready"){
         titleRow.child(text(edited?"Original estimate":"Estimated cost").text_color(t.muted))
           .child(text(plan.cost!=null?"$"+plan.cost:"Unavailable",14).font_bold());
-      }else titleRow.child(text(job.state==="decision"?"Needs decision":"Failed",13).font_bold().text_color(t.blocked));
+      }else if(job.reason!=="own")titleRow.child(text(job.state==="decision"?"Needs decision":"Failed",13).font_bold().text_color(t.blocked));
       if(plan?.round)titleRow.child(button("inspect-plan","Read plan",()=>owner.inspectPlan()));
       banner.child(titleRow);
       const why=job.reason==="design"?plan?.why:job.message||plan?.sizing_reason||plan?.why;
       if(why)banner.child(paragraph(why).text_size(13));
-      if(job.log)banner.child(muted("Runner log · "+job.log));
+      if(job.log&&job.reason!=="own")banner.child(muted("Runner log · "+job.log));
       layout.child(banner);
     }else if(run)layout.child(line().child(fill().child(Textarea.new(owner.input).h(50).px(10).py(6).rounded(8).border_1().border_color(t.input||t.border).bg(t.background).text_size(13))).child(mic(owner,owner.input)));
     else layout.child(muted("Applies to new reviews launched with ws-session. Workspace models and open reviews stay unchanged."));
@@ -453,13 +453,13 @@ export class ReviewEditor{
     }
     layout.child(columns.child(left).child(div().w(1).h_full().bg(t.border)).child(right.child(body))).child(rule());
     const issue=this.problem||(run&&owner.query.length>4000?"Use at most 4,000 characters.":run&&batch&&Object.keys(fields).some(k=>o[k])?"Commit pins and paths require one PR.":"");
-    const hint=issue||this.message||(automatic&&run?(job?(job.state==="decision"?"Resolve the hold in chat. Approval stays separate.":"Changes apply to this PR only. Start checks the revision and budget again."):"Prefill runs the planner only. Open Reviews to edit and start when ready."):"")||(o.estimate?"Plan first · ask above $"+o.estimate+" per PR or if unpriced":"Ask above $50 projected per PR or if unpriced")+(batch&&run?"  ·  Confirm the list in chat":"");
+    const hint=issue||this.message||(job?.own&&job.state!=="decision"?"Prefill only plans. Start fixes opens Claude Code and can edit your branch across rounds.":"")||(automatic&&run?(job?(job.state==="decision"?"Resolve the hold in chat. Approval stays separate.":"Changes apply to this PR only. Start checks the revision and budget again."):"Prefill runs the planner only. Open Reviews to edit and start when ready."):"")||(o.estimate?"Plan first · ask above $"+o.estimate+" per PR or if unpriced":"Ask above $50 projected per PR or if unpriced")+(batch&&run?"  ·  Confirm the list in chat":"");
     const footer=line().child(fill().child(paragraph(hint).text_size(12).text_color(issue?t.blocked:t.muted)));
     if(run){
       const disabled=owner.started||!this.validated(batch)||!local||!!owner.voice||!owner.query.trim()||owner.query.length>4000;
       const start=mode=>(_,cx)=>owner.start(mode,ref,batch,cx);
-      if(!job||job.state==="failed")footer.child(button("plan",automatic?job?job.stale?"Plan latest revision":"Retry plan":"Prefill":"Preview plan",start("plan"),false,disabled).tooltip("Ctrl Shift Enter"));
-      if(job?.reason!=="design"&&!job?.stale)footer.child(button("launch",batch?"Choose PRs":"Start review",start("review"),true,disabled).tooltip("Ctrl Enter"));
+      if(!job||job.state==="failed"||job.own&&job.state==="ready")footer.child(button("plan",automatic?job&&job.reason!=="own"?job.stale||job.own&&job.state==="ready"?"Plan latest revision":"Retry plan":"Prefill":"Preview plan",start("plan"),false,disabled).tooltip("Ctrl Shift Enter"));
+      if(job?.reason!=="design"&&!job?.stale)footer.child(button("launch",batch?"Choose PRs":job?.own?"Start fixes":"Start review",start("review"),true,disabled).tooltip("Ctrl Enter"));
     }else footer.child(button("save-defaults","Save defaults",(_,cx)=>this.save(cx),true,this.naming||!this.valid||this.saving||eq(this.saved,o)));
     return layout.child(footer);
   }

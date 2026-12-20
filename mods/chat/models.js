@@ -138,8 +138,9 @@ export function launchArgv(kind, model, effort, task) {
 
 // Codex switches for the session only. Claude's /model and /effort also save
 // themselves as the default for new sessions, so its settings file is put back.
-export async function switchModel(term, kind, model, effort, on, sleep) {
+export async function switchModel(term, kind, model, effort, on, sleep, isolated = false, canSend = () => true) {
   const send = async command => {
+    if (!canSend()) throw new Error("Session changed or waiting for an answer. Check model and effort.");
     const result = await hc(["send", term, command]);
     if (result.code !== 0) throw new Error(result.stderr?.trim() || "Could not apply model settings");
     return result;
@@ -156,6 +157,12 @@ export async function switchModel(term, kind, model, effort, on, sleep) {
       return;
     }
     if (effort) return send(`/effort ${effort}`);
+    return;
+  }
+  // Managed Claude sessions have their own HOME. Never overwrite host preferences.
+  if (isolated) {
+    if (model) { await send(`/model ${model}`); await sleep(1200); }
+    if (effort) await send(`/effort ${effort}`);
     return;
   }
   const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

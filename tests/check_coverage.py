@@ -51,6 +51,13 @@ def check():
         def load():
             return json.loads(subprocess.check_output([root/"adapters/ws-reviews","coverage",key],
                 env=dict(os.environ,WS_ROOT=str(tree))))
+        legacy = ("# Claims: Example round 1, "+sha[:9]+"\n## Completeness\n"
+                  "| Bound | Found by | Evidence | Check still open |\n| --- | --- | --- | --- |\n"
+                  "| `queue.py:6`, one entry | 1, 2 | Test passed for row 4. The extended suite was not rerun | none |\n")
+        items = cov.completeness(legacy, {"queue.py":{}}, sha)
+        assert len(items)==1 and items[0]["refs"]==[("queue.py",6)] and items[0]["rule"]=="one entry"
+        assert cov.assess(items[0],sha)[0]=="Partial" and "extended suite" in cov.assess(items[0],sha)[2]
+        assert not cov.completeness(legacy, {"queue.py":{}}, "0"*40)
         data = load()
         assert [p["state"] for p in data["items"]] == ["Partial","Inspected","Unverified"]
         assert data["items"][0]["next"] == "Verify retries" and len(data["items"][0]["notes"]) == 2
@@ -90,6 +97,59 @@ def check():
             pass
         else:
             raise AssertionError("mixed revision data")
+        # A live group can have only its packing, log and exact scratch setup.
+        group = "find:bound-1:topic2+topic3"
+        (folder/"run-local.log").write_text(group+", bound: group Queue order, 2 bounds; bound topic2, bound topic3\n"
+              "find:topic:topic1, topic: Check retries; topic1\n")
+        (folder/"loop").write_text("test")
+        write("packing.json", dict(sha=sha, target="example/demo#1"))
+        setup = dict(target="example/demo#1", round_dir=key, sha=sha, topics=["Check retries", "Keep order", "Drop once"],
+                     topic_groups=[dict(group="Queue order", topics=["Keep order", "Drop once"])])
+        scratch = tree/".worktrees/scratch/demo/round"
+        scratch.mkdir(parents=True)
+        def topics():
+            stages = [dict(label=group+"@example"), dict(label="find:topic:topic1@example")]
+            cov.finder_topics(tree, key, dict(stages=stages))
+            assert stages[0]["topicTitle"] == "Queue order" and stages[1]["topicTitle"] == "Check retries"
+            return stages[0].get("topicChecks")
+        assert topics() is None
+        for wrong in [dict(sha=base), dict(target="example/demo#2"), dict(round_dir=key+"x")]:
+            (scratch/"args.json").write_text(json.dumps({**setup, **wrong}))
+            assert topics() is None
+        (scratch/"args.json").write_text(json.dumps(setup))
+        assert topics() == [dict(number=2, text="Keep order"), dict(number=3, text="Drop once")]
+        (scratch.parent/"args.json").write_text(json.dumps({**setup, "topics":["Check retries", "Keep order", "Other"], "topic_groups":[dict(group="Queue order", topics=["Keep order", "Other"])]}))
+        assert topics() is None
+        write("launch.json", dict(args=setup))
+        assert topics()[1]["text"] == "Drop once"
+        # Fix rounds do not have launch.json. Final evidence supersedes missing finder notes.
+        (folder/"launch.json").unlink()
+        (folder/"loop").write_text("own PR")
+        target="example/demo#1"
+        write("result.json",dict(sha=sha,target=target,bounds=props,assemble="round assemble --sha "+sha+" --base "+base+" --risk local"))
+        write("packing.json",dict(sha=sha,target=target,bundles=[dict(label="code",files=["queue.py","jobs.go"])]))
+        (folder/"claims.md").write_text("# Claims: "+target+" round 1, "+sha[:9]+", example, light review\n\n"
+            "Verdict: APPROVE. No change needed.\n\n## Completeness\n"
+            "| Bound | Finder | Evidence | Still open |\n| --- | --- | --- | --- |\n"
+            "| `queue.py:6`, Two entries | 1 | row 2's run passed | none |\n\n"
+            "Local checks at "+sha[:9]+": Two tests passed.\n")
+        detail=dict(titleFrom="slug",status="finished",target=dict(repo="example/demo",number=1),config=dict(settings=[]))
+        cov.fix_summary(tree,key,detail)
+        assert detail["fix"]==dict(revision=sha,verdict="APPROVE",reason="No change needed.",checks="Two tests passed.")
+        assert detail["title"]=="fixture" and detail["config"]["settings"][0]["value"]=="light"
+        fixed=load()
+        assert [i["state"] for i in fixed["items"]]==["Test cited"]
+        assert fixed["files"][0]["added"] and fixed["files"][0]["functions"]
+        (folder/"claims.md").write_text((folder/"claims.md").read_text().replace(sha[:9],base[:9]))
+        cov.fix_summary(tree,key,detail)
+        assert detail["fix"]==dict(revision=sha)
+        write("result.json",dict(sha=base,target=target))
+        try:
+            cov.index(tree,key)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mixed fix revisions")
     print("Coverage mapping, evidence and revision checks passed")
 
 

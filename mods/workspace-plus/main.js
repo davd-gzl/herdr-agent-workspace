@@ -1,11 +1,11 @@
+import {Refresh} from "./refresh.js";
 import {dayMonth} from "./dates.js";
 import {ReviewPanel} from "./review-panel.js";
 import {openProgress,pendingReviews,phase} from "./progress.js";
 import {Start, initialFolder, standalone} from "./start.js";
-import {Chat} from "./chat.js";
-import {canToggle, followTab, mode, toggle, header} from "./split.js";
+import {observeTab, toggle, header} from "./split.js";
 import {Permissions,openPermissions} from "./permissions.js";
-import { Dialog, show, uiFont, readRound } from "./dialog.js";
+import { Dialog, show, uiFont, readRound, openReviewTerminal, focusReviewPane } from "./dialog.js";
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, checking, exec, focused, panes, openOverlay, home, layout, nextCommand, notify, props, run, settings, setShared, shared, spaces, theme } from "herdr";
@@ -49,6 +49,9 @@ function publishReviews(rows,waiting) {
   for(const p of reviewChats(rows,waiting,tabs,true))owners[p.terminal]=p.tab;
   for(const [key,val] of [["workspace.reviewSubjects",subjects],["workspace.reviewOwners",owners]])
     if(JSON.stringify(shared(key))!==JSON.stringify(val))setShared(key,val);
+}
+function reviewKey(r){
+  return r.path||r.run||r.job?.updated||r.chat?.terminal||r.id;
 }
 function reviewEntries(reviews,waiting,chats) {
   const rows=new Map();
@@ -118,7 +121,6 @@ export default class Desk extends View {
     if (props()?.reviewPanel) {this.reviewPanel=new ReviewPanel(cx,id=>standalone()?{hidden:true}:node(id));return;}
     if (props()?.start) {this.start=new Start(cx);return;}
     if (props()?.head) {this.header=props();return;}
-    if (props()?.chat) {this.chat=new Chat(cx);return;}
     if (props()?.inbox) {this.inbox=new Permissions(cx,props());return;}
     if (props()?.screen) {this.dialog=new Dialog(props(),cx);return;}
     this.bar = props()?.bar;
@@ -126,7 +128,7 @@ export default class Desk extends View {
     this.message = "Reading workspace…";
     if (checking()) return;
     if (this.bar) {
-      cx.timer.every(350,cx=>followTab(this,cx));
+      // The toolbar observes native pane and tab changes when Herdr renders it.
       cx.spawn(async cx => {
         for (;;) {
           action(await nextCommand());
@@ -134,19 +136,26 @@ export default class Desk extends View {
         }
       });
     } else {
+      this.discovery=new Refresh();
       this.permissions=new Permissions(cx);
       this.refresh(cx);
       cx.timer.every(1000, cx => {
-        if (shared("workspace.pendingReviews")?.length || this.data.reviews.some(r=>r.active) ||
-            Date.now()-(this.lastRefresh??0)>=4000) this.refresh(cx);
+        if(!this.busy)this.refresh(cx);
       });
     }
   }
 
   refresh(cx) {
     // Herdr keeps hidden blocks alive when an option changes.
-    if (standalone() || this.busy) return;
-    this.lastRefresh=Date.now();
+    if(standalone()){this.discovery.stop();return;}
+    if(this.busy)return;
+    const pending=shared("workspace.pendingReviews")?.length;
+    const active=this.data.reviews.some(r=>r.active);
+    const dir=home()+"/Projects/agent-workspace/.worktrees/scratch";
+    const updated=shared("workspace.reviewChanged")??0;
+    const interval=pending||Date.now()-updated<5000?1000:active?3000:this.message?6000:30000;
+    if(!this.discovery.due(pending?"launch":"sidebar",dir,interval))return;
+    const previousData=JSON.stringify([this.data,this.waiting,this.message]);
     this.busy = true;
     cx.spawn(async cx => {
       try {
@@ -187,26 +196,33 @@ export default class Desk extends View {
         this.data = {reviews:[],decisions:[]};
       } finally {
         this.busy = false;
-        cx.notify();
+        if(previousData!==JSON.stringify([this.data,this.waiting,this.message]))cx.notify();
       }
     });
   }
 
-  toolbar(t) {
+  toolbar(t,cx) {
     const width=this.barWidth??1000;
     const reviewTools=!standalone() && !!node("review-progress")?.hidden && !!chatRound();
     const tool=(key,glyph,name)=>{
-      const label=width>=840 || (width>=400 && key==="new");
+      const label=width>=840 || (width>=450 && key==="new");
       return h_flex().id("tool-"+key).h(28).px(width<400?5:8).gap(8).rounded(7).items_center().cursor_pointer().flex_none()
         .text_color(t.muted).accessibility_label(name).tooltip(shortcut[key]?name+"    "+shortcut[key]:name)
         .hover(s=>s.bg(t.hover).text_color(t.foreground)).on_click(()=>action(key))
         .child(icon(glyph,15))
         .when(label,e=>e.child(div().child(name)));
     };
+    const {chat,available}=observeTab(this,cx);
+    const target=chat?"Terminal":"Chat";
+    const switchView=h_flex().id("tool-chat").h(28).px(width<400?5:8).gap(7).rounded(7).items_center().flex_none()
+      .text_color(t.muted).accessibility_label("Show "+target)
+      .tooltip(available?"Show "+target+"    "+shortcut.chat:"Chat needs a connected agent in this tab")
+      .when(available,e=>e.cursor_pointer().hover(s=>s.bg(t.hover).text_color(t.foreground)).on_click(()=>toggle()))
+      .when(!available,e=>e.opacity(0.6))
+      .child(icon(chat?"terminal":"monitor",15)).child(target);
     return h_flex().id("workspace-tools").size_full().items_center().px(8).gap(3).border_t(1).border_color(t.border).text_size(12.5)
       .on_size_change(({width},cx)=>{const amount=width/settings().zoom;if(amount!==this.barWidth){this.barWidth=amount;cx.notify();}})
-      .when(canToggle()&&mode()!=="chat",e=>e.child(tool("chat","monitor","Show chat")))
-      .child(tool("terminal","terminal","Terminal"))
+      .child(switchView)
       .child(div().flex_1())
       .when(!standalone(),e=>e.child(tool("new","square-pen","New review"))
         .when(node("sidebar")?.hidden||node("sidebar")?.size?.px<160,b=>b.child(tool("archive","clock","Reviews"))))
@@ -243,19 +259,30 @@ export default class Desk extends View {
     const chats=reviewChats(reviews,waiting,spaces().flatMap(s=>s.tabs));
     const dock=node("review-progress");
     const shown=dock&&!dock.hidden&&shared("workspace.reviewPanel");
-    const entries=reviewEntries(reviews,waiting,chats);
+    const hidden=shared("workspace.hiddenReviews")??{};
+    const entries=reviewEntries(reviews,waiting,chats).filter(r=>!hidden[r.name.toLowerCase()]||
+      reviewKey(r)!==hidden[r.name.toLowerCase()]);
+    this.visibleReviews=entries;
     for(const [i,r] of entries.entries()){
       const id="review-"+i;
       const label=r.name.split("/").pop();
+      const hide=div().id(id+"-hide").p(4).rounded(5).flex_none().cursor_pointer().text_color(t.muted)
+        .tooltip("Hide from sidebar · keep history and chat").accessibility_label("Hide "+label+" from sidebar")
+        .hover(e=>e.bg(t.selected).text_color(t.foreground)).on_click((_,cx)=>{
+          cx.stop_propagation();
+          setShared("workspace.hiddenReviews",{...shared("workspace.hiddenReviews"),[r.name.toLowerCase()]:reviewKey(r)});
+          cx.notify();
+        }).child(svg("mods/pane/close.svg").size(13));
+      const compact=row=>h_flex().w_full().items_center().child(div().flex_1().min_w(0).child(row)).child(hide);
       if(r.waiting || r.chat){
-        list.push(this.row(t,id,r.status==="Needs input"?t.blocked:t.muted,label,r.status||"Chat",r.name,
-          ()=>r.chat?run("pane.focus",{pane:r.chat.pane}):run("tab.select",{id:r.id})));
+        list.push(compact(this.row(t,id,r.status==="Needs input"?t.blocked:t.muted,label,r.status||"Chat",r.name,
+          ()=>r.chat?focusReviewPane(r.chat):run("tab.select",{id:r.id}))));
         continue;
       }
       if(r.job){
-        const job=r.job,ready=job.state==="ready";
+        const job=r.job,ready=job.state==="ready"||job.reason==="own";
         const open=()=>r.active?show("archive",r.name):job.reason==="held"?show("detail",job.round):show("new",null,"Plan",{job});
-        list.push(this.row(t,id,ready?t.accent:r.active?t.muted:t.blocked,label,r.stage,r.name,open));
+        list.push(compact(this.row(t,id,ready?t.accent:r.active?t.muted:t.blocked,label,r.stage,r.name,open)));
         continue;
       }
       const status=r.rounds>1?r.rounds+" running":phase(r).replace("Design judge ended","Design ended").replace(/^Report$/,"Report saved");
@@ -274,11 +301,21 @@ export default class Desk extends View {
       list.push(h_flex().w_full().items_center().gap(3).flex_none().rounded(6).when(!!onRight,e=>e.bg(t.selected)).hover(e=>e.bg(t.hover)).child(entry)
         .when(!!path&&!onRight,e=>e.child(div().id(id+"-chat").flex_none().p(5).rounded(5)
           .cursor_pointer().text_color(t.accent).hover(s=>s.bg(t.selected))
-          .tooltip("Open review chat").accessibility_label("Open chat for "+label)
-          .on_click(()=>show("detail",path,"Plan",{openChat:true})).child(svg("mods/workspace-plus/message.svg").size(15)))));
+          .tooltip("Open Claude Code in the terminal").accessibility_label("Open Claude Code for "+label)
+          .on_click((_,cx)=>openReviewTerminal(this,path,r,cx))
+          .child(this.chatPending===path?div().child("…"):svg("mods/workspace-plus/message.svg").size(15)))).child(hide));
+      if(path&&!onRight&&this.chatError?.path===path)list.push(note(this.chatError.message).text_color(t.blocked));
     }
-    if (!list.length && !this.message) list.push(note("No reviews yet"));
+    if (!list.length && !this.message) list.push(note(Object.keys(hidden).length?"Open Reviews for history":"No reviews yet"));
     return list;
+  }
+
+  close(){
+    this.discovery?.stop();
+    this.reviewPanel?.updates?.stop();
+    this.dialog?.updates?.stop();
+    if(this.dialog?.lease&&shared("workspace.detailOpen")?.id===this.dialog.lease)
+      setShared("workspace.detailOpen",null);
   }
 
   render(cx) {
@@ -289,15 +326,15 @@ export default class Desk extends View {
     if (this.reviewPanel) return this.reviewPanel.render(t);
     if (this.start) return this.start.render(t);
     if (this.header) return header(this.header,t,this);
-    if (this.chat) return this.chat.render();
     if (this.inbox) return this.inbox.full(t);
     if (this.dialog) return this.dialog.render();
-    if (this.bar) return this.toolbar(t);
+    if (this.bar) return this.toolbar(t,cx);
     if (standalone()) return div();
     const {reviews,decisions} = this.data;
-    const live = new Set(reviews.filter(r=>r.active).map(r=>r.name.toLowerCase())).size;
     const note = text => div().px(8).py(5).text_size(11.5).text_color(t.muted).flex_none().child(text);
     const list = this.reviewRows(t,reviews,this.waiting??[],note);
+    const live=this.visibleReviews.filter(r=>r.active).length;
+    const waiting=this.visibleReviews.filter(r=>r.waiting).length;
     const needs = [];
     const groups = new Map();
     for (const d of decisions) {
@@ -324,7 +361,7 @@ export default class Desk extends View {
     return v_flex().size_full().px(8).py(4).gap(4).text_size(12).text_color(t.foreground)
       .child(this.permissions?.render(t) ?? div())
       .when(Boolean(this.message),e=>e.child(note(this.message)))
-      .child(this.section(t,"reviews","Reviews",[live?live+" live":"",this.waiting?.length?this.waiting.length+" waiting":""].filter(Boolean).join(" · "),list))
+      .child(this.section(t,"reviews","Reviews",[live?live+" live":"",waiting?waiting+" waiting":""].filter(Boolean).join(" · "),list))
       .when(!!needs.length,e=>e.child(this.section(t,"needs","Decisions",String(decisions.length),needs)));
   }
 }

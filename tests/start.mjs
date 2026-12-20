@@ -40,6 +40,11 @@ function load(name,expression){
   return new Function(...Object.keys(api),src.replace(/^import .*;$/gm,"").replace(/^export (?:default )?/gm,"")+"\nreturn "+expression)(...Object.values(api));
 }
 const follow=load("split","followTab"), Start=load("start","Start"), owner={};
+const contextMeter=load("split","contextMeter");
+assert.equal(contextMeter({used:207454,window:1000000},900).hint,"Context · 207,454 / 1,000,000 tokens");
+assert.equal(contextMeter({used:207454,window:1000000},380).label,"207.5k / 1M");
+assert.equal(contextMeter({used:207454,window:200000},900).label,"Context 207.5k tokens");
+assert.equal(contextMeter({},900),null);
 const canToggle=load("split","canToggle");
 assert.equal(canToggle(),false);
 follow(owner,cx);
@@ -96,6 +101,20 @@ assert.equal(stack.active,"talk-tab");
 stack.active="main"; // late native restore, not a user click
 tick();
 assert.equal(stack.active,"talk-tab");
+{
+  const observe=load("split","observeTab");
+  const updates=[], view={};
+  const render=()=>observe(view,{timer:{after:(_,fn)=>updates.push(fn)}});
+  for(let i=0;i<30;i++)render();
+  assert.equal(updates.length,1);
+  updates.shift()(cx);
+  render();
+  assert.equal(updates.length,0);
+  stack.active="main";
+  render();
+  assert.equal(updates.length,0);
+  assert.equal(stack.active,"talk-tab");
+}
 const toggle=load("split","toggle");
 toggle();
 await restart("talk-tab");
@@ -136,6 +155,37 @@ assert.deepEqual(chatPage(),saved);
 panes.push(second);
 second.app=null;
 restore();await Promise.all(timers);
+{
+  // Simulate Herdr dropping just a terminal block after closing a split.
+  const third={tab:"tab",pane:"third",terminal:"t3",app:null};
+  const {page,collect,matchesPage}=load("split","({page,collect,matchesPage})");
+  const two=page("tab",[first,second],null);
+  const swapped=page("tab",[second,first],two);
+  assert.deepEqual(collect(swapped),["t2","t1"]);
+  assert(!matchesPage(two,[second,first]));
+  const beside=page("tab",[first,third,second],two);
+  assert.deepEqual(collect(beside),["t1","t3","t2"]);
+  for(const closed of [second,third]){
+    const all=[first,second,third], kept=all.filter(p=>p!==closed);
+    const old=page("tab",all,null);
+    const row=old.children[0];
+    row.children.find(c=>c.id.endsWith("-"+closed.terminal)).children.pop();
+    assert.equal(matchesPage(old,kept),false);
+    assert.equal(matchesPage(old,all),false);
+    const repaired=page("tab",kept,old);
+    assert.deepEqual(collect(repaired),kept.map(p=>p.terminal));
+    assert.equal(repaired.children[0].children.length,2);
+    assert.equal(matchesPage(repaired,kept),true);
+  }
+  const mixed=chatPage();
+  mixed.children[0].children[1].children.pop();
+  panes=[first];spaces[0].tabs[0].panes=1;
+  restore();await Promise.all(timers);
+  assert.deepEqual(collect(chatPage()),["t1"]);
+  assert.equal(chatPage().children[0].size,undefined);
+  panes=[first,second];spaces[0].tabs[0].panes=2;
+  Object.assign(chatPage(),structuredClone(saved));
+}
 second.app="claude-code";
 restore();await Promise.all(timers);
 assert.equal(stack.active,"talk-tab");
@@ -214,7 +264,55 @@ picker.render();clicks.get("codex")();
 assert.deepEqual(calls.splice(0),[["tab.new",{space:"project",argv:picker.agents[1].run}]]);
 // A hidden sidebar can still receive timer ticks when the layout option changes.
 api.standalone=load("start","standalone");
+// Opening a listed commit or the whole patch never calls the broker's decision endpoint.
+{
+  const previous=api.exec, opened=[];
+  api.home=()=>"/fixture";
+  api.exec=async (name,args)=>{
+    opened.push([name.split("/").pop(),...args]);
+    return {code:0,stdout:'{"path":"/fixture/listed.diff"}'};
+  };
+  const q={id:"abc",title:"Push to owner/repo (private), branch feature",
+    details:"Warning\n\nCommits:\nabc1234 tip\n9876543 earlier\n\nFiles (1):\nx.txt"};
+  const sheet=Object.create(load("permissions","Permissions").prototype);
+  Object.assign(sheet,{details:new Map([[q.id,q]]),rows:[{requests:[q]}]});
+  sheet.preview({},q);
+  const runClick=async id=>{clicks.get(id)(cx,cx);await timers.pop();};
+  await runClick("diff-abc-9876543");
+  await runClick("diff-abc");
+  assert.deepEqual(opened,[["ws-session","push-diff","abc","9876543"],["code","/fixture/listed.diff"],
+    ["ws-session","push-diff","abc"],["code","/fixture/listed.diff"]]);
+  q.summary={base:"abc",tip:"def",direct:1,merges:1,imported:4,files:2};
+  sheet.preview({},q);
+  await runClick("base-abc");
+  assert.deepEqual(opened.slice(4),[["ws-session","push-diff","abc","base-abc-def"],["code","/fixture/listed.diff"]]);
+  sheet.rows=[];
+  await runClick("diff-abc");
+  assert.deepEqual(opened.slice(6),[["ws-session","push-diff","abc"]]);
+  sheet.preview({},{...q,title:"Comment on owner/repo#1",id:"other"});
+  assert.equal(clicks.has("diff-other"),false);
+  api.exec=previous;
+}
+{
+  const parse=load("permissions","destination");
+  const pair=parse("Push to owner/fork (private), branch feature then update team/project#7 (PUBLIC)");
+  assert.equal(pair.repo,undefined);
+  assert.equal(pair.edit,"team/project#7");
+  assert.equal(pair.upstream,"PUBLIC");
+  const label=load("permissions","draftAction");
+  const update="== pr-body.md\nTarget: https://github.com/team/widget/pull/12\n## Title\nNew\n## Body\nBody";
+  assert.equal(label(update),"Update team/widget#12");
+  assert.equal(label(update.replace("pull/12","compare/main...owner:fork:changes")),"Open PR in team/widget → main");
+  assert.equal(label(update.replace("pr-body.md","other.md")),"");
+  assert.equal(label(update+"\nTarget: https://github.com/other/repo/pull/3"),"");
+  assert.equal(label(update+"\n\n"+update),"");
+}
 api.Permissions=load("permissions","Permissions");
+let currentView="chat";
+api.appWindow=()=>({visible:true});
+api.watchFolder=()=>Object.assign(new Promise(()=>{}),{cancel(){}});
+api.Refresh=load("refresh","Refresh");
+Object.assign(api,{observeTab:()=>({available:true,chat:currentView==="chat"}),toggle:()=>{currentView=currentView==="chat"?"main":"chat";}});
 const Desk=load("main","Desk");
 const desk=new Desk(),ticks=[];
 let jobs=0;
@@ -222,6 +320,13 @@ const clock={spawn:()=>{jobs++;},timer:{every:(_,tick)=>ticks.push(tick)}};
 function poll(){for(const tick of ticks)tick(clock);}
 agentMode="standalone";
 desk.init({},clock);poll();
+for(const expected of ["main","chat"]){
+  clicks.clear();
+  desk.toolbar({});
+  assert.deepEqual([...clicks.keys()],["tool-chat"]);
+  clicks.get("tool-chat")();
+  assert.equal(currentView,expected);
+}
 assert.equal(jobs,0);
 agentMode="workspace";poll();
 assert.equal(jobs,2);

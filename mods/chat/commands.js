@@ -390,6 +390,31 @@ export function matchCommands(list, query, usage = {}) {
   };
   const scored = list.map((c) => [score(c), c]).filter(([s]) => s < 9);
   // A description only counts when no name matches.
-  return scored.filter(([s]) => s < 4 || scored.every(([t]) => t >= 4))
+  const byName = scored.some(([s]) => s < 4);
+  return scored.filter(([s]) => !byName || s < 4)
     .sort((a, b) => a[0] - b[0] || used(b[1]) - used(a[1]) || a[1].name.length - b[1].name.length || a[1].name.localeCompare(b[1].name)).map(([, c]) => c);
+}
+
+// A local history outranks these first-use shortcuts. Never invent a command
+// that the current agent did not offer, or change the text sent on selection.
+const quickCommands = new Map([
+  ["ws:review","Run one review round"],
+  ["ws:fix","Fix an issue and open a pull request"],
+  ["ws:push","Push the selected changes"],
+  ["ws:editor","Open the worktrees in VS Code"],
+  ["ws:try","Run a pull request locally"],
+  ["ws:post","Publish the draft and its linked files"],
+  ["ws:merge","Merge the selected pull request"],
+  ["ws:ready","Mark a draft ready for review"],
+  ["ws:report","Summarize work for a period"],
+  ["ws:autopilot","Work through a task list"],
+]);
+export function commandOrder(list, usage) {
+  const rank = [...quickCommands.keys()];
+  const priority = name => rank.includes(name) ? rank.indexOf(name) : name.startsWith("ws:") ? rank.length : rank.length+1;
+  return [...list].sort((a,b) => (usage[b.name]||0)-(usage[a.name]||0) ||
+    priority(a.name)-priority(b.name) || a.name.localeCompare(b.name));
+}
+export function commandSummary(c, desc) {
+  return quickCommands.get(c.name) || desc.split(/(?<=[.!?])\s+|;\s+/)[0];
 }

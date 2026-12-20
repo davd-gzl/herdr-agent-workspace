@@ -36,13 +36,17 @@ function column(tab,p){
     {id:id+"-head",type:"block",size:{px:headerHeight},content:{mod:"workspace-plus",props:{...props,head:true}}},
     {id:id+"-body",type:"block",content:{mod:"chat",props:p.app==="vibe"?{...props,vibe:true}:props}}]};
 }
-const leaf=n=>n?.children?.[1]?.content?.terminal??(n?.children?.[0]?.content?.props?.head?n.children[0].content.props.terminal:null);
-const collect=n=>leaf(n)?[leaf(n)]:(n?.children??[]).flatMap(collect);
+// Herdr removes a closed terminal's block immediately. Its header can still
+// occupy a full column. Count that column until the live pane list drops it.
+const isColumn=n=>n?.type==="column"&&n.id?.startsWith("talk-col-");
+const leaf=n=>isColumn(n)?n.children?.[0]?.content?.props?.terminal??n.children?.[1]?.content?.terminal:null;
+const collect=n=>isColumn(n)?[leaf(n)]:(n?.children??[]).flatMap(collect);
 function matchesColumn(n,p){
-  if(leaf(n)){
-    if(n.id!=="talk-col-"+p.pane+"-"+p.terminal)return false;
+  if(isColumn(n)){
+    if(n.children?.length!==2||n.id!=="talk-col-"+p.pane+"-"+p.terminal)return false;
     const body=n.children[1]?.content;
-    if(!names[p.app])return body?.terminal===p.terminal;
+    if(!names[p.app])return body?.terminal===p.terminal && n.children[0].content?.mod==="sheet-pane" &&
+      n.children[0].content.props?.pane===p.pane && leaf(n)===p.terminal;
     return n.children[0].size?.px===headerHeight && body?.mod==="chat" &&
       [body.props,n.children[0].content?.props].every(m=>m?.presentation && m.terminal===p.terminal &&
         m.owner_tab===p.tab && m.owner_pane===p.pane) && !!body.props?.vibe===(p.app==="vibe");
@@ -53,7 +57,7 @@ function page(tab,items,existing,anchor,direction){
   const byID=new Map(items.map(p=>[p.terminal,p]));
   const prune=n=>{
     const addr=leaf(n);
-    if(addr){
+    if(isColumn(n)){
       const p=byID.get(addr);
       byID.delete(addr);
       if(!p)return null;
@@ -62,27 +66,44 @@ function page(tab,items,existing,anchor,direction){
       return next;
     }
     const kids=(n?.children??[]).map(prune).filter(Boolean);
-    return kids.length>1?{...n,children:kids}:kids[0]??null;
+    if(kids.length!==1)return kids.length?{...n,children:kids}:null;
+    // A collapsed split fills its parent's slot, not its old divider width.
+    if(n.size)kids[0].size=n.size;
+    else delete kids[0].size;
+    return kids[0];
   };
   const divider={width:1,color:"border"};
   let root=prune(existing);
+  // Swap content in place, retaining the slot sizes when native panes move.
+  let slot=0;
+  const align=node=>{
+    if(isColumn(node)){
+      const p=items[slot++];
+      if(p.terminal!==leaf(node))Object.assign(node,column(tab,p));
+    }else node?.children?.forEach(align);
+  };
   if(root?.id==="talk-"+tab)root={...root,id:"group-"+tab};
   for(const p of byID.values()){
     const next=column(tab,p);
     if(!root){root=next;continue;}
+    // A split started by Herdr's shell header has no custom menu hint.
+    // Keep its position in the native pane order instead of appending it.
+    const prior=items[items.indexOf(p)-1]?.terminal;
+    const beside=anchor??prior;
     const type=direction==="down"?"column":"row";
     const pair=n=>({id:"split-"+p.pane,type,divider,children:[n,next]});
     const insert=n=>{
-      if(leaf(n))return leaf(n)===anchor?pair(n):n;
-      const at=n.children.findIndex(c=>leaf(c)===anchor);
+      if(leaf(n))return leaf(n)===beside?pair(n):n;
+      const at=n.children.findIndex(c=>leaf(c)===beside);
       if(n.type===type&&at>=0)n.children.splice(at+1,0,next);
       else n.children=n.children.map(insert);
       return n;
     };
-    if(anchor&&collect(root).includes(anchor))root=insert(root);
+    if(beside&&collect(root).includes(beside))root=insert(root);
     else if(!leaf(root)&&root.type===type)root.children.push(next);
     else root=pair(root);
   }
+  align(root);
   return {id:"talk-"+tab,type:"row",children:root?[root]:[],divider};
 }
 export function canToggle(){return selected().items.length>0;}
@@ -104,7 +125,40 @@ export function toggle(){
   if(existing&&(next==="main"||matchesPage(existing,items)))run("layout.select",{stack:"conversation-view",child});
 }
 function matchesPage(existing,items){
-  return collect(existing).length===items.length&&items.every(p=>matchesColumn(existing,p));
+  const order=collect(existing);
+  return order.length===items.length&&items.every((p,i)=>order[i]===p.terminal&&matchesColumn(existing,p));
+}
+// Herdr invalidates a view that reads spaces(), panes(), layout() or shared().
+// Select an existing stack child immediately. Only a structural change
+// needs the asynchronous adapter. Recheck native state before writing.
+export function observeTab(owner,cx){
+  const {tab,items,loading}=selected();
+  const current=view(layout());
+  const chat=!!current?.active?.startsWith("talk-");
+  if(current&&!loading&&!owner.routing){
+    const choice=shared(choiceKey)?.[tab];
+    const split=shared("workspace.splitChat");
+    const key=JSON.stringify([tab,current.active,choice,split?.until,
+      items.map(p=>[p.pane,p.terminal,p.app,p.zoomed])]);
+    if(key!==owner.observed){
+      owner.observed=key;
+      const target=items.length && choice!=="main"?"talk-"+tab:"main";
+      const existing=current.children.find(c=>c.id===target);
+      if(tab && current.active!==target && !split && !owner.routing &&
+          existing && (target==="main"||matchesPage(existing,items))){
+        run("layout.select",{stack:current.id,child:target});
+      }else schedule(owner,cx);
+    }
+  }
+  return {chat,available:items.length>0};
+}
+function schedule(owner,cx){
+  if(owner.pendingRoute||owner.routing)return;
+  owner.pendingRoute=true;
+  cx.timer.after(1,cx=>{
+    owner.pendingRoute=false;
+    followTab(owner,cx);
+  });
 }
 export function followTab(owner,cx){
   if(shared("layout")!=="agent-workspace-plus")return;
@@ -134,20 +188,26 @@ export function followTab(owner,cx){
   const launching=pending&&!split.shell&&items.some(p=>!names[p.app]&&!collect(current.children.find(c=>c.id===current.active)).includes(p.terminal));
   if(owner.tab===tab && choice!=="main" && current.active==="talk-"+tab && (launching||!items.length)){
     if(owner.waitingFor!==signature){owner.waitingFor=signature;owner.since=Date.now();}
-    if(Date.now()-owner.since<(launching?2500:650))return;
+    const wait=(launching?2500:650)-(Date.now()-owner.since);
+    if(wait>0){
+      cx.timer.after(wait,cx=>{if(owner.waitingFor===signature)schedule(owner,cx);});
+      return;
+    }
   }
   owner.waitingFor=null;
   owner.tab=tab;
-  const tree=JSON.parse(JSON.stringify(layout())), stack=view(tree);
-  if(!stack)return;
   owner.signature=signature;
-  const existing=stack.children.find(c=>c.id===target);
-  const prev=new Set(collect(existing));
+  const existing=current.children.find(c=>c.id===target);
   const zoomKey="workspace.beforeZoom."+tab;
   const saved=shared(zoomKey);
-  if(zoomed && target!=="main" && prev.size>1 && !saved)setShared(zoomKey,existing);
+  if(zoomed && target!=="main" && collect(existing).length>1 && !saved)setShared(zoomKey,existing);
   const match=existing && (target==="main" || matchesPage(existing,items));
   if(!match) {
+    // Only a changed chat topology needs a layout edit. Plain terminals,
+    // existing chats and tab switches use native selection.
+    const tree=layout(), stack=view(tree);
+    if(!stack)return;
+    const prev=new Set(collect(existing));
     const tabs=new Set(spaces().flatMap(s=>s.tabs.map(t=>"talk-"+t.id)));
     stack.children=stack.children.filter(c=>c.id==="main"||c.id==="start"||(tabs.has(c.id)&&c.id!==target));
     const adding=pending && items.some(p=>!prev.has(p.terminal));
@@ -160,7 +220,8 @@ export function followTab(owner,cx){
       try {
         const live=selected();
         if(live.tab!==tab || !matchesPage(next,live.items) ||
-            shared("layout")!=="agent-workspace-plus" || shared(choiceKey)?.[tab]!==choice){owner.signature=null;return;}
+            shared("layout")!=="agent-workspace-plus" || shared(choiceKey)?.[tab]!==choice){owner.observed=null;return;}
+        // A split layout exceeds run()'s 16-level argument limit.
         const result=await exec(home()+"/.local/bin/herdr-app",["do","layout.set",JSON.stringify({layout:tree})]);
         if(result.code!==0||!JSON.parse(result.stdout).ok)throw Error(result.stderr||result.stdout);
         const shell=items.find(p=>!names[p.app]&&p.focused);
@@ -172,11 +233,15 @@ export function followTab(owner,cx){
       } catch(e) {
         owner.signature=null;
         notify({title:"Could not open Chat",level:"error",body:String(e.message).slice(0,240)});
-      } finally {owner.routing=false;cx.notify();}
+      } finally {
+        owner.routing=false;
+        if(owner.signature!==null)owner.observed=null;
+        cx.notify();
+      }
     });
   } else {
     if(saved && !zoomed && target!=="main")setShared(zoomKey,null);
-    if(stack.active!==target)run("layout.select",{stack:stack.id,child:target});
+    if(current.active!==target)run("layout.select",{stack:current.id,child:target});
   }
 }
 const RING_SIZE = 14;
@@ -224,13 +289,24 @@ function ringIcon(pct, color, trackColor) {
     .when(Boolean(arc), (el) => el.child(window.paint_path(arc, color).absolute().left(0).top(0).size(RING_SIZE)));
 }
 
+function contextMeter(info,width){
+  if(!Number.isFinite(info?.used)||info.used<0)return null;
+  const limit=Number.isFinite(info.window)&&info.window>=info.used&&info.window>0?info.window:null;
+  const exact=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g,",");
+  const short=n=>n<1000?String(n):n>=1e6&&n%1e6===0?n/1e6+"M":(n/1000).toFixed(1).replace(/\.0$/,"")+"k";
+  const fmt=short;
+  return {label:(width>=520?"Context ":"")+fmt(info.used)+(limit?" / "+fmt(limit):" tokens"),
+    hint:"Context · "+exact(info.used)+(limit?" / "+exact(limit)+" tokens":" tokens · max not reported")};
+}
 function usageCard(p,t,info,width,details){
   const snap=p.app==="vibe"?info?.usage:info?.usage??shared("chat.usageLimits2")?.[(p.app==="codex"?"codex":"claude")+"|"];
   const limits=snap?.limits;
   const meters=h_flex().gap(width<450?4:9).items_center().flex_none().text_size(11.5).text_color(t.muted);
   const stale=!snap?.fetchedAt||Date.now()-snap.fetchedAt>360000;
   const now=Date.now();
-  const compact=width<495||(width<635&&limits?.fiveHour&&limits?.sevenDay);
+  const ctx=contextMeter(info,width);
+  if(ctx)details.push(ctx.hint);
+  const compact=!!ctx&&width<980||width<495||(width<635&&limits?.fiveHour&&limits?.sevenDay);
   let count=0;
   for(const [name,w] of [["5h",limits?.fiveHour],["Week",limits?.sevenDay],[limits?.other?.minutes?limits.other.minutes+"m":"Usage",limits?.other]]){
     if(!Number.isFinite(w?.pct))continue;
@@ -239,21 +315,21 @@ function usageCard(p,t,info,width,details){
     const label=remaining(at,now);
     const ink=w.pct>=90?t.blocked:w.pct>=75?t.working:t.accent;
     details.push(name+" "+w.pct+"%"+(label?" · resets in "+label:""));
+    if(ctx&&width<(count?640:405))continue;
     if(count && (width<345 || width<405&&p.status!=="idle"))continue;
     meters.child(h_flex().gap(4).items_center().when(width>=450,el=>el.child(ringIcon(w.pct,ink,t.border)))
       .child(name).child(div().text_color(t.foreground).child(w.pct+"%"))
       .when(!!label&&!compact,el=>el.child("↻ "+label)));
     count++;
   }
-  if(!count)return meters.child("Usage —");
-  if(stale)details.push("Cached");
-  if(stale)meters.child("cached");
-  if(limits.budget){
+  if(stale&&count)details.push("Cached");
+  if(stale&&count&&width>=800)meters.child("cached");
+  if(limits?.budget){
     const budget="$"+limits.budget.used.toFixed(2)+" / $"+limits.budget.limit;
     details.push(budget);
-    if(width>=600)meters.child(budget);
+    if(width>=(ctx?990:600))meters.child(budget);
   }
-  if(info?.used!=null&&width>=(count===1?520:700))meters.child("Context "+(info.window?Math.round(info.used/info.window*100)+"%":Math.round(info.used/1000)+"k"));
+  if(ctx)meters.child(div().text_color(t.foreground).font_semibold().child(ctx.label).tooltip(ctx.hint));
   return meters;
 }
 export function header(meta,t,owner){
@@ -268,7 +344,9 @@ export function header(meta,t,owner){
   const task=info?.topic||shared("workspace.sandboxes")?.[p.terminal]?.task;
   // A single chat already has its title in the tab. Split panes still need their own topics.
   const single=panes().filter(item=>item.tab===p.tab).length===1;
-  const topic=p.name||(single && (named||task)?"":task||(ref?[ref.type,ref.text.split("/").pop()].filter(Boolean).join(" "):""));
+  const inTab=single && (named||task) || named && task===named;
+  const reference=ref?[ref.type,ref.text.split("/").pop()].filter(Boolean).join(" "):"";
+  const topic=p.name||(inTab?"":task||reference);
   const action=(glyph,hint,fn)=>div().id(glyph+p.pane).size(22).flex_none().rounded(5).flex().items_center().justify_center()
     .cursor_pointer().tooltip(hint).accessibility_label(hint).text_color(t.muted).hover(s=>s.bg(t.hover).text_color(t.foreground))
     .on_click((e,cx)=>{cx.stop_propagation();fn();}).child(svg("mods/"+glyph+".svg").size(14));
@@ -283,7 +361,7 @@ export function header(meta,t,owner){
           props:{split:{...args,tab:p.tab,terminal:p.terminal}}});
       }else run(command,args);
     }).child(svg("mods/pane/"+icon+".svg").size(14));
-  const hasUsage=p.app!=="vibe"||info?.usage?.source==="vibe";
+  const hasUsage=p.app!=="vibe"||info?.usage?.source==="vibe"||info?.used!=null;
   const ink=p.status==="idle"?t.ansi2:t[p.status]??t.done;
   const state=p.status==="idle"?"Ready":p.status==="blocked"?"Needs you":p.status==="working"?"Working":p.status||"";
   const label=names[p.app]??"Agent";
@@ -299,9 +377,9 @@ export function header(meta,t,owner){
   const heading=h_flex().w_full().h(28).px(compact?4:8).bg(t.chrome).flex_none().items_center().gap(compact?3:6)
     .child(image(p.app==="vibe"?"mods/workspace-plus/brands/mistral-color.svg":"icons/"+(p.app==="codex"?"codex":"claude")+".svg").size(14).flex_none())
     .child(div().min_w(0).max_w(90).truncate().font_semibold().tooltip(hint).child(label))
-    .child(div().min_w(0).flex_1().truncate().text_color(t.muted).tooltip(hint).child(topic||p.terminal))
+    .child(div().min_w(0).flex_1().truncate().text_color(t.muted).tooltip(hint).child(topic||""))
     .when(!!cap,el=>el.child(div().text_color(t.muted).text_size(11).child("$"+cap+" cap").tooltip("Native per-run USD limit")))
-    .when(hasUsage&&width>=280,el=>el.child(div().min_w(0).max_w(Math.floor(width*.43)).overflow_hidden()
+    .when(hasUsage&&width>=280,el=>el.child(div().min_w(0).max_w(Math.floor(width*.57)).overflow_hidden()
       .child(usage)))
     .child(div().size(6).flex_none().rounded_full().tooltip(state).bg(ink))
     .when(p.status!=="idle",el=>el.child(div().text_color(p.status==="blocked"?t.blocked:t.muted).text_size(11.5).child(state)));
@@ -312,7 +390,6 @@ export function header(meta,t,owner){
       .child(button("ph-d-"+pane,"split-down","Split below","pane.split",{direction:"down",pane}))
       .child(button("ph-z-"+pane,p.zoomed?"unzoom":"zoom",p.zoomed?"Restore panes":"Zoom pane","pane.zoom",{pane}))
       .child(button("ph-x-"+pane,"close","Close pane","pane.close",{pane})));
-  heading.child(action("workspace-chrome/monitor","Show CLI    Ctrl Alt C",toggle));
   heading.child(action("workspace-chrome/search","Search this chat",()=>setShared("workspace.focusChat",{address:p.terminal,search:true,until:Date.now()+1200})));
   return frame.child(heading).child(controls);
 }

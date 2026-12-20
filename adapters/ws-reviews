@@ -178,11 +178,9 @@ elif len(argv)==4 and argv[0]=="source":
     except (KeyError,TypeError,AttributeError,OSError,subprocess.SubprocessError):
         sys.exit("Reviewed file unavailable")
     except ValueError as e:sys.exit(str(e))
-elif len(argv)>=2 and argv[0] in ("chat","conversation"):
+elif len(argv)>=2 and argv[0]=="chat":
     sys.path.insert(0,str(here))
-    from review_chat import lookup,origin,transcript
-    from chat import messages
-    from collections import deque
+    from review_chat import lookup,origin
     api=runpy.run_path(str(here/"snapshot.py"))
     tree,key,_,_=resolve_review(argv[1],api["workspaces"](),api)
     if not key:sys.exit("Waiting for a review folder")
@@ -191,14 +189,6 @@ elif len(argv)>=2 and argv[0] in ("chat","conversation"):
         info.update(folder=str(tree),key=key)
         if info["kind"] in ("external","focus"):
             info["id"]=origin(tree,key)
-        if argv[0]=="conversation":
-            # Never attach a second writer to a session owned by another app.
-            sid=origin(tree,key)
-            file=transcript(tree,sid) if sid else None
-            if not file:sys.exit("No verified review conversation")
-            info["messages"]=list(deque(([role,text[:24000]] for role,text in messages("claude-code",file)
-                if role in ("user","assistant") and text.strip() and not text.lstrip().startswith(
-                    ("<system-reminder>","<local-command-","<command-name>","<task-notification>"))),maxlen=40))
         print(json.dumps(info))
     except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
 elif argv in (["live"],["runs"]) or (argv and argv[0].startswith(("early/","tree/","projects/"))):
@@ -259,6 +249,13 @@ elif argv in (["live"],["runs"]) or (argv and argv[0].startswith(("early/","tree
         if len(argv)>1:print(read(key,*argv[1:],tree=tree),end="")
         else:
             detail=json.loads(read(key,tree=tree))
+            sys.path.insert(0,str(here))
+            from review_coverage import finder_topics, fix_summary
+            try:finder_topics(tree,key,detail)
+            except (OSError,ValueError,KeyError,TypeError,RuntimeError):pass
+            if (tree/key/"loop").is_file():
+                try:fix_summary(tree,key,detail)
+                except (ValueError,TypeError,AttributeError,OSError,subprocess.SubprocessError):pass
             if prefix:detail["worktree"]=tree.name
             if detail.get("status")=="running":
                 for row in api["reviews"](tree):

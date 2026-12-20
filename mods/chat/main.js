@@ -5,7 +5,7 @@ import {Vibe,vibePicker} from "./vibe.js";
 // Opened as a dialog (mod.open:chat, Cmd+N) it is the New chat form: it starts
 // the agent in a new space and opens its client-local conversation view.
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, TextView, TextareaState, Textarea, Popover, HoverCard, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar, TextView, TextareaState, Textarea, Popover, HoverCard, InputState, Input } from "gpui-base";
 import {
   checking, exec, hc, run, props, terminals, panes, spaces, theme, settings, appHome, home,
   watchFolder, nextCommand, pickFolder, shared, setShared, closeOverlay, machines, openOverlay, notify,
@@ -18,7 +18,7 @@ import { Transcript, parseAgyModel } from "./parse.js";
 import { inheritedHistory, rebaseHistory } from "./history.js";
 import { folderPoll } from "./poll.js";
 import { ownerPane, qualifyAddress, chatProps } from "./identity.js";
-import { openChat as openConversation, showTerminal, presentationPane, presentationVisible, presentationLayoutReady } from "./presentation.js";
+import { findNode, openChat as openConversation, showTerminal, presentationPane, presentationVisible, presentationLayoutReady } from "./presentation.js";
 import { resolveSession } from "./session.js";
 import { codexTitleIdentity, titleMatchesFile } from "./title.js";
 import { bindingKey, chooseBinding } from "./binding.js";
@@ -26,7 +26,7 @@ import { Tail, locate, agentKind, machineOf } from "./source.js";
 import { catalog, launchArgv, modelName, switchModel, CLAUDE_EFFORTS } from "./models.js";
 import { emojify, emojiMatches } from "./emoji.js";
 import { parsePrompt, choose, toggleChoice, menuAtBottom } from "./prompt.js";
-import { loadCommands, matchCommands } from "./commands.js";
+import { loadCommands, matchCommands, commandSummary, commandOrder } from "./commands.js";
 import { askSide, sessionOf, control, listSessions, listAgySessions, askCodexSide, codexCalls } from "./sdk.js";
 import { copyText, pasteImage, pickFiles, imageSize } from "./platform.js";
 import { live, liveSnapshot } from "./stream.js";
@@ -87,8 +87,30 @@ function sessionTopic(entries) {
   return "";
 }
 
+const fallbackColors = () => settings().dark
+  ? {ink:"#ffcf80", background:"#432f16", border:"#ad792a"}
+  : {ink:"#854400", background:"#fff4d6", border:"#d69930"};
 const PAGE = 60;
-const CHAT_WIDTH = 800;
+
+// Read the local Claude Code catalog once per refresh interval. Keep only
+// per-model capacities. Never infer a remote session's limit from this host.
+async function claudeWindows(){
+  const folder=home()+"/.claude/cache/model-catalog";
+  let latest=null;
+  for(const name of await fs.readdir(folder)){
+    if(!/^[\w-]+-cc\.json$/.test(name))continue;
+    try{
+      const entry=JSON.parse(await fs.readFile(folder+"/"+name,"utf8"));
+      if(Array.isArray(entry.catalog?.config?.models)&&(!latest||entry.fetchedAt>latest.fetchedAt))latest=entry;
+    }catch{}
+  }
+  const limits={};
+  for(const model of latest?.catalog.config.models??[]){
+    const n=model.runtime?.max_input_tokens;
+    if(typeof model.id==="string"&&Number.isSafeInteger(n)&&n>0)limits[model.id]=n;
+  }
+  return limits;
+}
 const uiFont = typeof fonts === "function" && fonts().includes("Liberation Sans") ? "Liberation Sans" : null;
 
 // Observe delivery only. Neither private instructions nor attachments belong in layout state.
@@ -99,7 +121,7 @@ function reviewRequest(message, terminal, start) {
   for (const match of message.matchAll(targets)) refs.add(match[1]+"#"+match[2]);
   return {refs:[...refs], terminal, start};
 }
-const gutter = width => Math.max(width < 410 ? 12 : 20, Math.round((width - CHAT_WIDTH) / 2) + 8);
+const gutter = width => width < 410 ? 12 : 20;
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic)$/i;
 const AGENTS = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
@@ -339,6 +361,7 @@ export default class Chat extends View {
     // The side chat (/btw): questions about the conversation, answered by a
     // read-only fork of it, so the agent is never interrupted.
     this.side = { open: false, items: [], off: 0, viewH: 0, contentH: 0 };
+    this.menuScroll = VirtualListScrollHandle.new();
     this.menuSel = 0;
     const machine = p.machine !== undefined ? p.machine || null : this.dialog ? activeSpace()?.machine || null : null;
     this.cfg = { kind: shared("chat.kind") ?? "claude", machine,
@@ -349,7 +372,7 @@ export default class Chat extends View {
     this.historyDraft = "";
     this.input = TextareaState.new({ placeholder: this.dialog ? "What should the agent do? (optional)" : "Ask for follow-up changes" });
     this.input.set_auto_grow(1, 10);
-    this.input.on("submit", (e, cx) => { if (!e?.shift && !this.voice) this.send(cx); });
+    this.input.on("submit", (e, cx) => { if (!e?.shift && !this.voice) this.send(cx,Boolean(e?.ctrl || e?.control)); });
     this.input.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.input.on("focus", (_e, cx) => {
       this.inputFocused = true;
@@ -416,7 +439,39 @@ export default class Chat extends View {
     } catch {}
 
     if(checking())return;
-    if(this.presentation)cx.timer.every(240,cx=>{
+    cx.spawn(async (cx) => {
+      await fs.mkdir(`${appHome()}/${CACHE}`, { recursive: true }).catch(() => {});
+      await exec("find", [`${appHome()}/${CACHE}`, "-mtime", "+7", "-type", "f", "-delete"]).catch(() => {});
+    });
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (!this.chatVisible()) continue;
+        if (c === "focus") this.input.focus();
+        if (c === "search") this.openSearch(cx);
+        cx.notify();
+      }
+    });
+    if (this.dialog) this.loadCatalog(this.cfg.kind, this.cfg.machine, cx);
+    cx.timer.every(2000, cx => {
+      // Pending delivery keeps running even while this chat is hidden.
+      if (!this.presentation || this.pending.length || this.outbox?.items?.length || this.chatVisible()) this.check(cx);
+    });
+    this.check(cx);
+  }
+
+  // setShared already invalidates the view. Handle an addressed request
+  // once, after rendering, so other tabs never wake up to check for it.
+  focusRequest(cx) {
+    if(!this.presentation||this.handlingRequest)return;
+    const post=shared("workspace.preparePost");
+    const focus=shared("workspace.focusChat");
+    if(!(post?.until>Date.now()&&this.sessionResolved&&post.id===sessionOf(this.file)&&
+          (!post.address||post.address===this.terminalId))&&
+       !(focus?.address===this.terminalId&&focus.until>Date.now()))return;
+    this.handlingRequest=true;
+    cx.timer.after(1,cx=>{
+      this.handlingRequest=false;
       const draft=shared("workspace.preparePost");
       if(draft?.until>Date.now() && draft.id && draft.id===sessionOf(this.file) &&
           (!draft.address||draft.address===this.terminalId) && this.chatVisible() && this.sessionResolved &&
@@ -438,22 +493,6 @@ export default class Chat extends View {
         else this.input.focus();
       }
     });
-    cx.spawn(async (cx) => {
-      await fs.mkdir(`${appHome()}/${CACHE}`, { recursive: true }).catch(() => {});
-      await exec("find", [`${appHome()}/${CACHE}`, "-mtime", "+7", "-type", "f", "-delete"]).catch(() => {});
-    });
-    cx.spawn(async (cx) => {
-      for (;;) {
-        const c = await nextCommand();
-        if (!this.chatVisible()) continue;
-        if (c === "focus") this.input.focus();
-        if (c === "search") this.openSearch(cx);
-        cx.notify();
-      }
-    });
-    if (this.dialog) this.loadCatalog(this.cfg.kind, this.cfg.machine, cx);
-    cx.timer.every(2000, (cx) => this.check(cx));
-    this.check(cx);
   }
 
   get term() {
@@ -481,10 +520,12 @@ export default class Chat extends View {
   // scrape a terminal while its TUI (or another tab) is on screen.
   chatVisible() {
     if (this.dialog) return true;
+    if (appWindow()?.visible===false) return false;
+    const active = spaces().find((space) => space.active)?.tabs?.find((tab) => tab.active);
+    if (this.presentation && active?.id !== this.owner.owner_tab) return false;
     const mine = this.myPane();
     if (!mine) return false;
     if (this.presentation && !presentationVisible(layout(), this.owner)) return false;
-    const active = spaces().find((space) => space.active)?.tabs?.find((tab) => tab.active);
     if (active?.id !== mine.tab) return false;
     if (this.presentation) return true;
     return !panes().some((pane) => pane.tab === mine.tab && pane.zoomed && pane.pane !== mine.pane);
@@ -802,9 +843,6 @@ export default class Chat extends View {
         if (kind === "agy" && snap && !this.tuiQueueBusy) {
           const nextQueued = snap.queued ?? [];
           if (JSON.stringify(nextQueued) !== JSON.stringify(this.tuiQueued ?? [])) {
-            if (nextQueued.length > (this.tuiQueued?.length ?? 0) && this.outboxExpanded == null) {
-              this.outboxExpanded = true;
-            }
             this.tuiQueued = nextQueued;
             tuiQueuedChanged = true;
           }
@@ -862,8 +900,11 @@ export default class Chat extends View {
 
   hover(key) {
     return (on, cx) => {
-      if (on && this.hovered !== key) { this.hovered = key; cx.notify(); }
-      else if (!on && this.hovered === key) { this.hovered = null; cx.notify(); }
+      if (on ? this.hovered === key : this.hovered !== key) return;
+      this.hovered = on ? key : null;
+      // A stationary pointer crosses many cards during a trackpad gesture.
+      // Refresh the Copy/Edit buttons once it settles, not on every crossing.
+      if (!this.scrolling) cx.notify();
     };
   }
 
@@ -903,7 +944,17 @@ export default class Chat extends View {
   // a Copy button and a Play button: shell code runs in a console beside the
   // chat when one is open; otherwise Play puts the code in the message box.
   reply(e, t) {
-    const parts = splitCode(e.text ?? "").flatMap(part => part.md != null ? splitMarkdownTables(part.md) : [part]);
+    const text = e.text ?? "";
+    if (text && !/\||```|~~~/.test(text)) return div().w_full().child(this.markdown(e.key, text, t));
+    // Streaming can change the text of an existing entry in place.
+    this.replyParts ??= new WeakMap();
+    let cached = this.replyParts.get(e);
+    if (cached?.text !== text) {
+      const parts = splitCode(text).flatMap(part => part.md != null ? splitMarkdownTables(part.md) : [part]);
+      cached = {text, parts};
+      this.replyParts.set(e, cached);
+    }
+    const {parts} = cached;
     if (parts.length === 1 && parts[0].md != null) return div().w_full().child(this.markdown(e.key, e.text, t));
     return v_flex().w_full().gap(8).children(parts.map((p, n) => {
       if (p.md != null) return div().w_full().child(this.markdown(`${e.key}-${n}`, p.md, t));
@@ -990,50 +1041,57 @@ export default class Chat extends View {
   }
 
   used(name) {
+    this.menuCache = null;
     this.usage[name] = (this.usage[name] ?? 0) + 1;
     try { localStorage.setItem("cmdUsage", JSON.stringify(this.usage)); } catch {}
   }
 
-  // The / menu while a command is typed, as the Claude app draws it. With
-  // nothing typed after the /: your top skills, then submenus for all skills,
-  // the model and all commands. With a word: every command that matches.
+  // Keep a single scroll position per composer. Filtering or changing the
+  // command source resets it. Repainting a streamed reply does neither.
   slash() {
     if (this.dialog || !this.cmds) return null;
-    // Enter's line break lands in the box (where the cursor is) before the
-    // submit that reads it; a command name has none.
     const v = this.input.value().replace(/\n/g, "");
     const m = /^\/(\S*)$/.exec(v);
-    if (!m || this.menuClosed === v) return null;
-    if (v !== this.menuFor) { this.menuFor = v; this.menuSel = 0; if (m[1]) this.menuSub = null; }
-    const cmd = (c) => ({ type: "cmd", c });
-    let rows;
-    if (m[1]) rows = matchCommands(this.cmds, m[1], this.usage).map(cmd);
-    else if(this.vibe)rows=this.cmds.map(cmd);
-    else {
-      const skills = this.cmds.filter((c) => c.kind === "skill" || c.kind === "plugin");
-      const others = this.cmds.filter((c) => c.kind !== "skill" && c.kind !== "plugin");
-      if (this.menuSub === "skills") rows = [{ type: "back", label: "All skills" }, ...skills.map(cmd)];
-      else if (this.menuSub === "commands") rows = [{ type: "back", label: "All commands" }, ...others.map(cmd)];
-      else if (this.menuSub === "model") rows = [{ type: "back", label: "Model" }, ...(this.models ?? []).map((md) => ({ type: "model", m: md }))];
-      else if (this.menuSub === "resume") rows = [{ type: "back", label: "Resume a conversation" },
-        ...(this.sessions ?? []).map((x) => ({ type: "session", s: x }))];
-      else if (this.menuSub === "permissions") rows = [{ type: "back", label: "Permission mode" }, ...modesOf(this.current().kind).map((x) => ({ type: "mode", mode: x }))];
-      else {
-        const top = [...skills].sort((x, y) => (this.usage[y.name] ?? 0) - (this.usage[x.name] ?? 0)).slice(0, 3);
-        rows = [
-          ...(skills.length ? [{ type: "header", label: "Skills" }, ...top.map(cmd)] : []),
-          ...(skills.length > 3 ? [{ type: "sub", id: "skills", label: "All skills", icon: "scroll" }] : []),
-          { type: "sep" },
-          ...(this.models?.length ? [{ type: "sub", id: "model", label: "Model", icon: "model", detail: modelName(this.current().cat?.models, this.current().model) }] : []),
-          { type: "sep" },
-          { type: "sub", id: "commands", label: "All commands", icon: "terminal" },
-        ];
-      }
+    if (this.menuClosed !== v) this.menuClosed = null;
+    if (!m || this.menuClosed === v) {
+      this.menuFor = this.menuSub = this.menuFilter = this.menuCache = null;
+      return null;
     }
-    const pickable = rows.filter((r) => r.type !== "header" && r.type !== "sep" && r.type !== "back");
-    if (!pickable.length && this.menuSub !== "resume") return null;
-    this.menuSel = Math.min(this.menuSel, pickable.length - 1);
-    return { rows, pickable, sel: this.menuSel, nav: !m[1] };
+    if (v !== this.menuFor) {
+      this.menuFor = v;
+      this.menuSel = 0;
+      if (m[1]) this.menuSub = null;
+    }
+    if (!this.menuSub) {
+      const filter = this.menuFilter || "All";
+      const cached = this.menuCache;
+      if (!cached || cached.v !== v || cached.list !== this.cmds || cached.filter !== filter) {
+        const skill = c => c.kind === "skill" || c.kind === "plugin";
+        const hits = m[1] ? matchCommands(this.cmds, m[1], this.usage)
+          : commandOrder(this.cmds, this.usage);
+        const unique = new Map();
+        for (const c of hits) if (!unique.has(c.name)) unique.set(c.name, {type:"cmd", c});
+        const all = [...unique.values()];
+        const skills = all.filter(row => skill(row.c));
+        const rows = filter === "All" ? all : filter === "Skills" ? skills : all.filter(row => !skill(row.c));
+        this.menuCache = {v, list:this.cmds, filter, rows, total:all.length, hasSkills:this.cmds.some(skill)};
+        this.menuSel = 0;
+        this.menuScroll.scroll_to_item(0);
+      }
+      const {rows,total} = this.menuCache;
+      if (!total) return null;
+      return {rows, pickable:rows, sel:this.menuSel, nav:!m[1], filter};
+    }
+    let rows;
+    if (this.menuSub === "model") rows = [{type:"back",label:"Model"}, ...(this.models ?? []).map(md=>({type:"model",m:md}))];
+    else if (this.menuSub === "resume") rows = [{type:"back",label:"Resume a conversation"},
+      ...(this.sessions ?? []).map(s=>({type:"session",s}))];
+    else if (this.menuSub === "permissions") rows = [{type:"back",label:"Permission mode"},
+      ...modesOf(this.current().kind).map(mode=>({type:"mode",mode}))];
+    else return null;
+    const pickable = rows.slice(1);
+    this.menuSel = Math.max(0, Math.min(this.menuSel, pickable.length - 1));
+    return {rows, pickable, sel:this.menuSel, nav:true};
   }
 
   emojifyInput() {
@@ -1162,7 +1220,7 @@ export default class Chat extends View {
     const e = this.mentionMenu();
     const ROWS = 8;
     const start = Math.max(0, Math.min(e.sel - Math.floor(ROWS / 2), e.items.length - ROWS));
-    return h_flex().w_full().max_w(CHAT_WIDTH).child(v_flex().id("mention-menu").w(520).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
+    return h_flex().w_full().child(v_flex().id("mention-menu").w(520).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
       .child(div().px(10).pt(4).pb(4).text_size(11).font_semibold().text_color(t.dim).child(e.loading && !e.items.length ? "Looking for files…" : e.query ? `Files matching "${e.query}"` : "Files in this project"))
       .children(e.items.slice(start, start + ROWS).map((p, n) => {
         const i = start + n, dir = p.endsWith("/");
@@ -1183,7 +1241,7 @@ export default class Chat extends View {
     const e = this.emojiMenu();
     const ROWS = 8;
     const start = Math.max(0, Math.min(e.sel - Math.floor(ROWS / 2), e.items.length - ROWS));
-    return h_flex().w_full().max_w(CHAT_WIDTH).child(v_flex().id("emoji-menu").w(380).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
+    return h_flex().w_full().child(v_flex().id("emoji-menu").w(380).p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
       .child(div().px(10).pt(4).pb(4).text_size(11).font_semibold().text_color(t.dim).child(`Emoji matching ":${e.query}"`))
       .children(e.items.slice(start, start + ROWS).map((x, n) => {
         const i = start + n;
@@ -1267,9 +1325,20 @@ export default class Chat extends View {
     const k = e.keystroke;
     if (k === "up" || k === "down" || k === "ctrl-p" || k === "ctrl-n") {
       const d = k === "up" || k === "ctrl-p" ? -1 : 1;
-      this.menuSel = (m.sel + d + m.pickable.length) % m.pickable.length;
-    } else if (k === "tab" || k === "enter") this.choose(m.pickable[m.sel], cx);
-    else if (k === "right" && m.pickable[m.sel]?.type === "sub") this.choose(m.pickable[m.sel], cx);
+      if (m.pickable.length) {
+        this.menuSel = (m.sel + d + m.pickable.length) % m.pickable.length;
+        if (m.filter || this.menuSub) {
+          const h = this.menuRowHeight, top = this.menuScroll.offset().y, y = this.menuSel*h;
+          const space = this.menuScroll.viewport_size().height;
+          if (y < top) this.menuScroll.scroll_to_item(this.menuSel);
+          else if (y+h > top+space) this.menuScroll.scroll_to_item(Math.max(0,this.menuSel+1-Math.floor(space/h)));
+        }
+      }
+    } else if (k === "tab" || k === "enter") this.pickHighlighted(m, cx);
+    else if ((k === "left" || k === "right") && m.nav && m.filter && this.menuCache.hasSkills) {
+      const tabs = ["All","Skills","Commands"];
+      this.menuFilter = tabs[(tabs.indexOf(m.filter)+(k==="left"?2:1))%tabs.length];
+    }
     else if ((k === "left" || k === "escape") && this.menuSub) { this.menuSub = null; this.menuSel = 0; }
     else if (k === "escape") this.menuClosed = this.input.value().replace(/\n/g, "");
     else return;
@@ -1277,11 +1346,22 @@ export default class Chat extends View {
     cx.notify();
   }
 
+  // A wheel scroll can put the keyboard selection offscreen. Reveal it
+  // before accepting a key, especially for session and permission pickers.
+  pickHighlighted(menu,cx) {
+    const h=this.menuRowHeight, top=this.menuScroll.offset().y, space=this.menuScroll.viewport_size().height;
+    const y=menu.sel*h;
+    if (space>0 && (y+h<=top || y>=top+space)) {
+      this.menuScroll.scroll_to_item(menu.sel,"center");
+      return cx.notify();
+    }
+    this.choose(menu.pickable[menu.sel],cx);
+  }
+
   // A pick from the menu. A command goes into the message box as a chip, to
   // add what it takes and send; it isn't sent yet, as in the Claude app.
   choose(row, cx) {
     if (!row) return;
-    if (row.type === "sub") { this.menuSub = row.id; this.menuSel = 0; return cx.notify(); }
     if (row.type === "model") { this.input.set_value(""); this.menuSub = null; this.applyModel(row.m.id, null, cx); return cx.notify(); }
     if (row.type === "session") { this.input.set_value(""); this.menuSub = null; this.deliverCommand(`/resume ${row.s.id}`, cx); return cx.notify(); }
     if (row.type === "mode") { this.input.set_value(""); this.menuSub = null; this.setMode(row.mode, cx); return cx.notify(); }
@@ -1305,6 +1385,7 @@ export default class Chat extends View {
       return clear();
     }
     if (cmd.action === "status" || cmd.action === "usage") { this.hostCard(cmd.action, cx); return clear(); }
+    if (cmd.action === "skills" && !args && this.t?.kind === "claude") return this.openSub("skills");
     if (["memory", "hooks", "mcp", "skills", "plugins", "config"].includes(cmd.action) && !args) { this.infoCard(cmd.action, cx, cmd.name); return clear(); }
     if (cmd.action === "help") { this.openSub("commands"); return true; }
     if (cmd.action === "diff") {
@@ -1351,7 +1432,10 @@ export default class Chat extends View {
     this.input.set_selected_range({ start: 1, end: 1 });
     this.menuFor = "/";
     this.menuClosed = null;
-    this.menuSub = id;
+    this.menuSub = id === "skills" ? null : id;
+    this.menuFilter = id === "skills" ? "Skills" : null;
+    this.menuCache = null;
+    this.menuScroll.scroll_to_item(0);
     this.menuSel = 0;
     this.input.focus();
     return true;
@@ -1390,9 +1474,6 @@ export default class Chat extends View {
         if (!this.tuiQueueBusy) {
           const nextQueued = liveSnapshot(r.stdout, "agy")?.queued ?? [];
           if (JSON.stringify(nextQueued) !== JSON.stringify(this.tuiQueued ?? [])) {
-            if (nextQueued.length > (this.tuiQueued?.length ?? 0) && this.outboxExpanded == null) {
-              this.outboxExpanded = true;
-            }
             this.tuiQueued = nextQueued;
             changed = true;
           }
@@ -1618,7 +1699,7 @@ export default class Chat extends View {
           ["Model", [modelName(cat?.models, model), effort].filter(Boolean).join(" · ")],
           ["Folder", folder],
           ["Session", threadOf(this.file)],
-          ["Context", ctx?.window ? `${Math.round(100 * ctx.used / ctx.window)}% full · ${ctx.used.toLocaleString()} of ${ctx.window.toLocaleString()} tokens` : null],
+          ["Context", ctx?.used!=null ? ctx.used.toLocaleString()+(ctx.window?" / "+ctx.window.toLocaleString():"")+" tokens" : null],
           ["Account", [account?.account?.email, limits?.rateLimits?.planType].filter(Boolean).join(" · ")],
         ].filter(([, v]) => v) });
         else {
@@ -1640,7 +1721,7 @@ export default class Chat extends View {
               ["Mode", agyModeOf(screen)],
               ["Folder", folder],
               ["Session", sessionOf(this.file)],
-              ["Context", ctx?.window ? `${Math.round(100 * ctx.used / ctx.window)}% full · ${ctx.used.toLocaleString()} of ${ctx.window.toLocaleString()} tokens` : null],
+              ["Context", ctx?.used!=null ? ctx.used.toLocaleString()+(ctx.window?" / "+ctx.window.toLocaleString():"")+" tokens" : null],
             ].filter(([, v]) => v),
           });
         } else {
@@ -1815,7 +1896,7 @@ export default class Chat extends View {
     const shown = lines.slice(top, end).filter((l, i, a) => l.trim() || (i > 0 && a[i - 1].trim()));
     const q = P.q;
     const hasCustom = Boolean(q?.options?.some((o) => /^(?:type something|other)\b/i.test(o)));
-    return h_flex().w_full().justify_center().child(v_flex().id("term-panel").w_full().max_w(CHAT_WIDTH).p(12).gap(10).rounded(14)
+    return h_flex().w_full().justify_center().child(v_flex().id("term-panel").w_full().p(12).gap(10).rounded(14)
       .border_1().border_color(t.accent).bg(t.popover).shadow_md()
       .child(h_flex().gap(8).items_center()
         .child(svg("mods/chat/icons/terminal.svg").size(14).text_color(t.dim))
@@ -1906,6 +1987,19 @@ export default class Chat extends View {
     return this.catalogs[key];
   }
 
+  chatSubject(entries) {
+    const cached=this.subject;
+    if(cached?.entries===entries && cached.count===entries.length &&
+       cached.revision===this.t?.revision)return cached;
+    let ref=null;
+    for(let i=entries.length-1;i>=0&&!ref;i--){
+      if(entries[i].kind!=="user")continue;
+      const m=[...String(entries[i].text??"").matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(pull|issues)\/([1-9]\d*)\b|\b([\w-]+\/[\w.-]+)#([1-9]\d*)\b/gi)].pop();
+      if(m)ref={type:m[2]==="issues"?"Issue":m[2]?"PR":"",text:(m[1]||m[4])+"#"+(m[3]||m[5])};
+    }
+    return this.subject={entries,count:entries.length,revision:this.t?.revision,ref,topic:sessionTopic(entries)};
+  }
+
   // Follows the terminal: which agent runs there, which log it writes, and
   // what it shows while waiting for the person.
   check(cx) {
@@ -1989,14 +2083,20 @@ export default class Chat extends View {
     this.loadUsageLimits(term, kind, cx);
     if (this.presentation && visible) {
       const entries=this.t?.entries??[];
-      let ref=null;
-      for(let i=entries.length-1;i>=0&&!ref;i--){
-        if(entries[i].kind!=="user")continue;
-        const m=[...String(entries[i].text??"").matchAll(/https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(pull|issues)\/([1-9]\d*)\b|\b([\w-]+\/[\w.-]+)#([1-9]\d*)\b/gi)].pop();
-        if(m)ref={type:m[2]==="issues"?"Issue":m[2]?"PR":"",text:(m[1]||m[4])+"#"+(m[3]||m[5])};
-      }
+      const {ref,topic}=this.chatSubject(entries);
       const ctx=this.t?.context;
-      const data={ref,topic:sessionTopic(entries),used:ctx?.used??null,window:ctx?.window??null,usage:this.vibe?this.vibe.usage??null:this.currentUsageSnapshot()};
+      const localClaude=kind==="claude"&&!machineOf(this.term);
+      if(localClaude&&ctx&&!ctx.window&&Date.now()>(this.catalogRefresh??0)){
+        this.catalogRefresh=Date.now()+300000;
+        cx.spawn(async cx=>{
+          this.claudeLimits=await claudeWindows().catch(()=>({}));
+          cx.notify();
+        });
+      }
+      const model=this.t?.model??"";
+      const limit=ctx?.window??(localClaude?this.claudeLimits?.[model]:null);
+      const data={ref,topic,used:ctx?.used??null,window:limit>0&&limit>=ctx?.used?limit:null,
+        usage:this.vibe?this.vibe.usage??null:this.currentUsageSnapshot()};
       const id="workspace.info."+this.term;
       if(JSON.stringify(shared(id))!==JSON.stringify(data))setShared(id,data);
     }
@@ -2369,9 +2469,6 @@ export default class Chat extends View {
   }
 
   saveOutbox() {
-    if (!this.outbox.items.length) {
-      this.outboxExpanded = null; this.outboxHovered = null; this.outboxHeight = null; this.outboxOffset = 0;
-    }
     if (!this.outboxKey) return;
     const value = JSON.stringify(this.outbox);
     if (value !== this.savedOutbox) {
@@ -2421,7 +2518,6 @@ export default class Chat extends View {
       if (error) {
         this.pending = this.pending.filter(message => message !== pending);
         if (!this.pending.length) this.codexHandoff?.cancelUserSend();
-        if (!paused && !item.direct) this.outboxExpanded = true;
       }
       this.saveOutbox();
       cx.notify();
@@ -2432,7 +2528,7 @@ export default class Chat extends View {
     const items = this.outbox.failedItems;
     if (!items.length) return null;
     const context = this.queueContext();
-    return h_flex().w_full().justify_center().child(v_flex().w_full().max_w(CHAT_WIDTH).gap(6)
+    return h_flex().w_full().justify_center().child(v_flex().w_full().gap(6)
       .children(items.map(item => v_flex().id(`failed-send-${item.id}`).w_full().gap(5).px(12).py(9)
         .rounded(10).border_1().border_color(t.blocked).bg(t.background)
         .child(h_flex().gap(8).items_center()
@@ -2586,78 +2682,57 @@ export default class Chat extends View {
     });
   }
 
-  outboxView(t, inline = false) {
-    const outboxItems = this.outbox.visibleItems;
-    const tuiItems = this.visibleTuiQueued();
-    const items = [...outboxItems, ...tuiItems];
-    if (!items.length) return null;
+  // One visible queue, with the action on the message it will send.
+  outboxView(t) {
+    const items = [...this.outbox.visibleItems, ...this.visibleTuiQueued()];
     const context = this.queueContext();
-    const hasError = outboxItems.some((item) => item.state === "error");
-    const expanded = Boolean(this.outboxExpanded ?? (hasError || tuiItems.length > 0));
-    const height = Math.min(240, this.outboxHeight ?? items.length * 80);
-    const offset = Math.max(0, Math.min(this.outboxOffset ?? 0, (this.outboxHeight ?? height) - height));
-    const headerLabel = hasError
-      ? `${items.length} queued · delivery failed`
-      : outboxItems.length === 0 && tuiItems.length > 0
-        ? `${items.length} queued in TUI`
-        : `${items.length} queued`;
-    const toggle = h_flex().id("outbox-toggle").px(12).py(inline ? 2 : 9).gap(8).items_center().justify_end()
-      .cursor_pointer().text_size(12).text_color(hasError ? t.blocked : t.muted).hover(style => style.text_color(t.foreground))
-      .on_click((_e, cx) => { this.outboxExpanded = !expanded; this.outboxHovered = null; cx.notify(); })
-      .child(headerLabel)
-      .child(div().text_size(11).child(expanded ? "▴" : "▾"));
-    if (inline && !expanded) return toggle.flex_none();
-    return h_flex().w_full().justify_center().child(v_flex().id("outbox").w_full().max_w(CHAT_WIDTH)
-      .rounded(18).overflow_hidden()
-      .child(toggle.w_full())
-      .when(expanded, el => el.border_1().border_color(hasError ? t.blocked : t.input).child(div().id("outbox-scroll").w_full()
-        .h(height).flex_none().relative().overflow_hidden().border_t(1).border_color(t.border)
-        .on_scroll_wheel((e, cx) => {
-          this.outboxOffset = Math.max(0, Math.min(offset - e.delta.y, (this.outboxHeight ?? height) - height));
-          cx.stop_propagation(); cx.notify();
-        })
-        .child(v_flex().absolute().left(0).right(0).top(-offset)
-          .on_size_change((size, cx) => {
-            if (Math.abs(size.height - (this.outboxHeight ?? 0)) > 0.5) {
-              this.outboxHeight = size.height; cx.notify();
-            }
-          })
-          .children(items.map((item) => {
-            const isTui = item.source === "tui";
-            const paused = !isTui && context.scope !== item.scope;
-            const unavailable = isTui
-              ? (this.tuiQueueBusy || !this.term)
-              : (paused || !["idle", "done", "working", "error"].includes(context.status));
-            const hovered = this.outboxHovered === item.id || item.state === "error";
-            return h_flex().id(`outbox-${item.id}`).w_full().min_h(44).flex_none().relative().px(12).py(10).gap(10).items_center()
-              .on_hover((on, cx) => {
-                if (on) this.outboxHovered = item.id;
-                else if (this.outboxHovered === item.id) this.outboxHovered = null;
-                cx.notify();
-              })
-              .child(v_flex().flex_1().min_w(0).items_end().gap(4)
-                .when(Boolean(item.text), row => row.child(div().text_right().text_size(13).child(item.text)))
-                .when(item.attachments.length > 0, row => row.child(h_flex().gap(6).flex_wrap().justify_end()
-                  .children(item.attachments.map(file => file.image ? this.img(file.image.ref, t, 96, 64)
-                    : div().text_size(11).text_color(t.muted).child(file.name)))))
-                .when(paused || item.state === "sending" || (isTui && outboxItems.length > 0), row => row.child(div().text_size(11).text_color(t.dim)
-                  .child(paused ? "Paused · different session" : item.state === "sending" ? "Sending…" : "Queued in TUI")))
-                .when(Boolean(item.error), row => row.child(div().text_right().text_size(11).text_color(t.blocked).child(item.error))))
-              // Reserve the action gutter so hover never reflows the message.
-              .child(h_flex().w(90).h(18).flex_none().gap(4).items_center().justify_end()
-                .when(hovered && item.state !== "sending", row => row
-                  .child(div().id(`outbox-send-${item.id}`).flex_none().h(18).px(8).rounded_full().border_1().border_color(item.state === "error" ? t.blocked : t.input)
-                    .flex().items_center().justify_center().cursor_pointer().text_size(10).text_color(t.foreground)
-                    .hover(style => style.border_color(t.accent).text_color(t.accent))
-                    .on_click((_e, cx) => isTui ? this.instantTuiQueued(item.tuiIndex, cx) : this.pumpOutbox(cx, item.id))
-                    .child(item.state === "error" ? "Retry" : "Instant")
-                    .when(unavailable, button => button.opacity(0.4)))
-                  .child(div().id(`outbox-remove-${item.id}`).cursor_pointer().px(4).text_color(t.muted)
-                    .on_click((_e, cx) => {
-                      if (isTui) this.removeTuiQueued(item.tuiIndex, cx);
-                      else { this.outbox.remove(item.id); this.saveOutbox(); cx.notify(); }
-                    }).child("×"))));
-          }))))));
+    const claude = this.t?.kind === "claude";
+    const list = v_flex().id("outbox").w_full().min_w(0).max_h(186).overflow_y_scrollbar()
+      .rounded(11).border_1().border_color(t.input);
+    for (const [i,item] of items.entries()) {
+      const tui = item.source === "tui", sending = item.state === "sending";
+      const reason = tui ? (this.tuiQueueBusy || !this.term ? "Terminal busy" : null)
+        : this.vibe && context.status === "working" ? "Vibe accepts messages when idle."
+        : this.outbox.retryReason(context, item.id);
+      const send = item.state === "error" ? "Retry" : "Send now";
+      const hint = reason || (claude && context.status === "working"
+        ? "Interrupt Claude and send now, including any messages already in its terminal queue"
+        : "Send this message now");
+      const tag = sending ? "Sending…" : item.error ? "Failed" : tui ? "In terminal" : "Queued";
+      const message = v_flex().flex_1().min_w(0).gap(3)
+        .when(!!item.text, e=>e.child(div().text_size(13).child(item.text)))
+        .when(!!item.attachments?.length, e=>e.child(h_flex().gap(6).flex_wrap()
+          .children(item.attachments.map(file=>file.image ? this.img(file.image.ref,t,72,46)
+            : div().text_size(11).text_color(t.muted).child(file.name)))))
+        .when(!!item.error, e=>e.child(div().text_size(11).text_color(t.blocked).child(item.error)));
+      const actions = h_flex().items_center().flex_none().gap(4)
+        .child(div().text_size(11).text_color(item.error ? t.blocked : t.muted).child(tag));
+      if (!sending) {
+        actions.child(div().id("outbox-send-"+item.id).px(7).py(3).rounded(6).font_semibold()
+          .text_size(12).text_color(t.accent).tooltip(hint).accessibility_label(hint)
+          .when(!!reason,e=>e.opacity(.5))
+          .when(!reason,e=>e.cursor_pointer().hover(s=>s.bg(t.hover)).on_click((event,cx)=>{
+            cx.stop_propagation();
+            if (event.click_count>1) return;
+            if (tui) this.instantTuiQueued(item.tuiIndex,cx);
+            else this.pumpOutbox(cx,item.id);
+          })).child(send));
+        actions.child(div().id("outbox-remove-"+item.id).px(5).py(2).cursor_pointer().text_color(t.muted)
+          .tooltip("Remove from queue").hover(s=>s.text_color(t.foreground)).on_click((event,cx)=>{
+            cx.stop_propagation();
+            if (event.click_count>1) return;
+            if (tui) this.removeTuiQueued(item.tuiIndex,cx);
+            else { this.outbox.remove(item.id); this.saveOutbox(); cx.notify(); }
+          }).child("×"));
+      }
+      const row = (this.width<410 ? v_flex() : h_flex().items_start()).id("outbox-"+item.id)
+        .w_full().min_w(0).flex_none().px(10).py(6).gap(5)
+        .when(i>0,e=>e.border_t(1).border_color(t.border));
+      if (this.width<410) row.child(actions).child(message.flex_none());
+      else row.child(message).child(actions);
+      list.child(row);
+    }
+    return list;
   }
 
   userCount() {
@@ -2667,6 +2742,7 @@ export default class Chat extends View {
   // Sent messages leave the queue once the log records them: a user message
   // added since, with the same text (files only: any new one).
   settle() {
+    if (!this.pending.length) return;
     const users = (this.t?.entries ?? []).filter((e) => e.kind === "user" && !e.command);
     // One the log never matched goes once the agent has been idle a while.
     const status = this.terminal()?.status;
@@ -2824,13 +2900,13 @@ export default class Chat extends View {
     });
   }
 
-  send(cx) {
+  send(cx, immediate=false) {
     if (agentKind(this.terminal()) === "codex") {
       const identity = codexTitleIdentity(this.terminal());
       if (!this.sessionResolved || (identity && this.file && !titleMatchesFile(identity, this.file))) return;
     }
     const menu = this.slash();
-    if (menu) return this.choose(menu.pickable[menu.sel], cx);
+    if (menu) return this.pickHighlighted(menu, cx);
     const mm = this.mentionMenu();
     if (mm?.items.length) return this.pickMention(mm.items[mm.sel], cx);
     const em = this.emojiMenu();
@@ -2876,9 +2952,10 @@ export default class Chat extends View {
     if ((this.vibe||!/^[\/!]/.test(text)) && context.scope) {
       const direct = this.outbox.canSendDirect(context);
       this.tracer?.record("send", { queued: true, direct, len: text.length });
-      this.outbox.enqueue({ text, paths: files, attachments, direct }, context.scope);
+      const queued=this.outbox.enqueue({ text, paths: files, attachments, direct }, context.scope);
       this.saveOutbox();
-      this.pumpOutbox(cx);
+      const steer=immediate && !direct && !this.vibe && context.status==="working";
+      this.pumpOutbox(cx,steer ? queued.id : null);
       return cx.notify();
     }
     // Slash commands and ! lines are logged as notes, not messages: no bubble for them.
@@ -3059,21 +3136,28 @@ export default class Chat extends View {
 
   // Switches the running session's model or effort.
   applyModel(model, effort, cx, term = null) {
-    const live = term ?? (() => { try { return this.terminal?.(); } catch { return null; } })();
+    const live = this.terminal?.() ?? term;
     const kind = this.t?.kind ?? agentKind(live);
     if (!kind || this.switching) return;
-    if (kind === "claude" && ["working", "blocked"].includes(live?.status)) {
-      this.error = "Wait for Claude to finish the current turn before switching model or effort.";
+    const cur = this.current();
+    const target = this.term;
+    // Recheck before each command. Claude can ask a question between /model and /effort.
+    const canSend = () => this.term === target && (kind !== "claude" ||
+      ((this.terminal?.() ?? term)?.status !== "blocked" && !this.idleAsk && !this.panel && !this.t?.pendingQuestion));
+    if (!canSend()) {
+      this.error = "Answer Claude’s prompt before changing settings.";
       return cx.notify();
     }
-    const cur = this.current();
+    if (kind === "claude" && model === cur.model && !effort) return;
     this.switching = true;
     cx.spawn(async (cx) => {
       try {
         // Claude resets effort to the new model's default; send it too.
         const m = model && model !== cur.model ? model : kind === "codex" ? cur.model : null;
         const e = effort ?? cur.effort;
-        await switchModel(this.term, kind, m, e, machineOf(this.term), (ms) => sleep(cx, ms));
+        const isolated=kind==="claude" && Boolean(shared("workspace.sandboxes")?.[this.term]);
+        await switchModel(target, kind, m, e, machineOf(target), (ms) => sleep(cx, ms), isolated, canSend);
+        if (this.term !== target) { this.switching = false; return cx.notify(); }
         this.chosen = { model: model ?? cur.model, effort: e ?? cur.effort, logged: this.t?.model };
         this.error = null;
       } catch (err) {
@@ -3199,16 +3283,15 @@ export default class Chat extends View {
       changes: changes?.map(file => ({...file, file: fileLink(file.path, term?.foreground?.cwd ?? term?.cwd ?? pane?.cwd, true)?.file ?? file.path})) ?? null,
       mode: change ? "diff" : /\.(md|markdown|mdown)$/i.test(target.file) ? "preview" : "source",
       collapseOthers, revision: Date.now()}});
+    const current=layout();
+    if (findNode(current,"chat-preview")) {
+      // Both blocks already belong to this layout. No shell or CLI round trip.
+      run("layout.select",{stack:"panel-body",child:"chat-preview"});
+      run("layout.show",{id:"panel"});
+      return;
+    }
     cx.spawn(async () => {
-      try {
-        const current = layout();
-        const find = (node, id) => node?.id === id ? node : (node?.children ?? []).map(child => find(child, id)).find(Boolean);
-        if (!find(current, "chat-preview")) await herdr("layout.set", {layout: previewLayout(current)});
-        else {
-          await herdr("layout.select", {stack: "panel-body", child: "chat-preview"});
-          await herdr("layout.show", {id: "panel"});
-        }
-      }
+      try { await herdr("layout.set", {layout:previewLayout(layout())}); }
       catch(error) { notify({title:"Could not open file preview",body:String(error?.message ?? error),level:"error"}); }
     });
   }
@@ -3279,6 +3362,12 @@ export default class Chat extends View {
     }
     if (e.kind === "thinking") return this.thinkingView(e, t, last);
     if (e.kind === "notice") {
+      if (e.event === "model_fallback") {
+        const {ink, background, border} = fallbackColors();
+        return v_flex().w_full().gap(3).px(12).py(9).rounded(9).border_1().border_color(border).bg(background)
+          .child(div().font_semibold().text_size(13).text_color(ink).child("Automatic switch · " + e.text))
+          .child(div().text_size(12).text_color(ink).child(e.reason));
+      }
       const at = new Date(e.timestamp);
       const time = Number.isFinite(at.getTime()) ? `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}` : null;
       return h_flex().w_full().gap(5).py(2).items_center().text_size(11.5).text_color(t.dim)
@@ -3493,7 +3582,7 @@ export default class Chat extends View {
   }
 
   changeHover(id, trigger, file, entryKey, t) {
-    if (sidebarVisible(layout())) return trigger;
+    if (sidebarVisible(layout())) return trigger.tooltip(file.path);
     this.diffHoverGeometry ??= {};
     const side = gutter(this.width);
     const width = this.changeWidths?.[entryKey] ?? Math.max(200, this.width - 2 * side);
@@ -3506,7 +3595,7 @@ export default class Chat extends View {
     const lines=diffLines(file);
     const content = v_flex().w(geometry.width).max_h(geometry.height).rounded(8).border_1().border_color(t.input).bg(t.popover).shadow_lg().overflow_hidden()
       .on_scroll_wheel((_event,cx) => cx.stop_propagation())
-      .child(div().h(32).flex_none().px(12).flex().items_center().text_size(12).font_medium().child(file.path.split(/[\\/]/).at(-1)))
+      .child(div().h(32).flex_none().px(12).flex().items_center().text_size(12).font_medium().child(div().min_w(0).flex_1().truncate().child(file.path).tooltip(file.path)))
       .child(v_flex().id("hover-scroll-"+id).max_h(Math.max(64,geometry.height-34)).min_h(0).overflow_y_scrollbar()
         .child(patchView("hover-"+id,lines.length>80?[...lines.slice(0,80),{kind:"note",text:"Open to see the full patch"}]:lines,t)));
     return HoverCard.new(`diff-hover-${id}`)
@@ -3542,9 +3631,10 @@ export default class Chat extends View {
           const id=`${entry.key}-${index}`;
           const row=h_flex().id(`file-${id}`).px(10).py(4).gap(8).items_center()
             .when(index===files.length-1&&(entry.files.length<=3||expanded),el=>el.rounded_b(11))
-            .child(this.changeHover(id,div().min_w(0).flex_1().truncate().text_size(12.5).cursor_pointer()
+            .child(div().flex_1().min_w(0).overflow_hidden().flex().child(
+              this.changeHover(id,div().min_w(0).flex_1().truncate().text_size(12.5).cursor_pointer()
               .hover(style=>style.text_color(t.accent)).on_click((_event,cx)=>this.openChanges(entry,cx,index))
-              .child(overview.labels[index]),file,entry.key,t))
+              .child(overview.labels[index]),file,entry.key,t)))
             .child(stats(file.added,file.removed));
           return row;
         }))))
@@ -3716,7 +3806,7 @@ export default class Chat extends View {
       .child(v_flex().flex_1().min_w(0).child(div().child(m.label)).child(div().text_size(11).text_color(t.dim).child(m.desc)));
     const menu = v_flex().w(300).p(4).rounded(10).border_1().border_color(t.border).bg(t.popover).shadow_lg()
       .child(div().px(10).pt(8).pb(4).text_size(11).font_semibold().text_color(t.dim).child(this.vibe?"Agent mode · this session":"Agent mode"))
-      .children(modes.map(item))
+      .when(!!this.showModes, el => el.children(modes.map(item)))
       .when(busy, (el) => el.child(div().px(10).py(6).text_size(11).text_color(t.dim).child(hint)));
     return Popover.new("mode-menu").anchor("bottom_left").open(Boolean(this.showModes))
       .on_open_change((open, cx) => { this.showModes = open; if (open) this.readMode(cx); cx.notify(); })
@@ -3734,14 +3824,15 @@ export default class Chat extends View {
   // into the model menu so neither the microphone nor Send gets pushed out.
   composerModel() {
     const {kind, cat, model, effort} = this.current();
-    const name = modelName(cat?.models, model) || (this.vibe ? "Model" : "");
+    const fallback = this.t?.fallback?.model === model ? this.t?.fallback : null;
+    const name = fallback?.label || modelName(cat?.models, model) || (this.vibe ? "Model" : "");
     const efforts = cat?.models.find(m => m.id === model)?.efforts ?? (kind === "claude" ? CLAUDE_EFFORTS : []);
     const split = this.width >= 390 && (!!this.vibe || efforts.length > 0) && Boolean(effort);
-    return {cat, model, name, effort, efforts, split};
+    return {cat, model, name, effort, efforts, split, fallback};
   }
 
   modelMenu(term, t) {
-    const {cat, model, name, effort, efforts, split} = this.composerModel();
+    const {cat, model, name, effort, efforts, split, fallback} = this.composerModel();
     if (!name && !effort) return div();
     const label = value => value === "xhigh" ? "Extra High" : value ? value[0].toUpperCase()+value.slice(1) : "Auto";
     const select = (m, e) => (_ev, cx) => {
@@ -3762,24 +3853,33 @@ export default class Chat extends View {
       const title = isEffort ? label(effort) : name || "Model";
       const menu = v_flex().w(isEffort?174:240).p(4).rounded(10).border_1().border_color(t.border).bg(t.popover).shadow_lg();
       const heading = text => div().px(10).pt(6).pb(4).text_size(11).font_semibold().text_color(t.muted).child(text);
-      if (!isEffort) {
+      if (this[state] && !isEffort) {
         menu.child(heading("Model"));
         if (this.vibe) menu.child(vibe("model", title));
         else menu.children((cat?.models ?? []).map(m => option("mm-"+m.id, m.name, m.id===model, select(m.id,null))));
       }
-      if ((isEffort || !split) && (this.vibe || efforts.length)) {
+      if (this[state] && (isEffort || !split) && (this.vibe || efforts.length)) {
         if (!isEffort) menu.child(div().h(1).mx(6).my(4).bg(t.border));
         menu.child(heading("Effort"));
         if (this.vibe) menu.child(vibe("thinking","Thinking · "+label(effort)));
         else menu.children(efforts.map(e => option("me-"+e,label(e),e===effort,select(null,e))));
       }
-      if (term?.status === "working") menu.child(div().px(10).py(6).text_size(11).text_color(t.dim).child("Changes queue until the agent is ready."));
+      if (term?.status === "working" && (this.t?.kind ?? agentKind(term)) !== "claude") {
+        menu.child(div().px(10).py(6).text_size(11).text_color(t.dim)
+          .child("Changes queue until the agent is ready."));
+      }
       const tiny = this.width < 265;
       const modeSpace = this.width >= 510 ? 134 : this.width >= 325 ? 38 : 0;
       const modelSpace = this.width - (split ? 305 : 198) - modeSpace - (machineOf(this.term) ? 18 : 0);
+      const warning = !isEffort && fallback;
       const trigger = h_flex().id(id).flex_none().h(28).px(6).gap(5).items_center().rounded(7).cursor_pointer()
         .text_size(12).text_color(this[state]?t.foreground:t.muted).hover(s=>s.bg(t.hover).text_color(t.foreground))
-        .tooltip(this.switching ? "Applying model settings…" : [name,label(effort)].filter(Boolean).join(" · "))
+        .when(!!warning, el => {
+          const {ink, background, border} = fallbackColors();
+          return el.bg(background).text_color(ink).border_1().border_color(border).font_semibold();
+        })
+        .tooltip(this.switching ? "Applying model settings…" : warning
+          ? `${warning.text}\n${warning.reason}` : [name,label(effort)].filter(Boolean).join(" · "))
         .when(tiny, el=>el.child(svg("mods/chat/icons/model.svg").size(15)))
         .when(!tiny, el=>el.child(div().max_w(isEffort?78:Math.min(172,Math.max(46,modelSpace))).truncate().child(title)))
         .child(this.switching && !isEffort ? div().frames(SPINNER,90) : svg("mods/chat/icons/chevron-down.svg").size(11).flex_none());
@@ -3789,7 +3889,53 @@ export default class Chat extends View {
     return h_flex().gap(2).items_center().child(picker(false)).when(split,el=>el.child(picker(true)));
   }
 
-  body(t) {
+  chatRows(entries, render) {
+    const zoom = settings().zoom || 1;
+    const prior = this.rowLayout;
+    const search = this.searching ? this.search.value() : "";
+    if (!prior || prior.source !== this.t || prior.width !== this.width || prior.zoom !== zoom ||
+        prior.search !== search || prior.limit !== this.limit) {
+      this.rowLayout = { source:this.t, width:this.width, zoom, search,
+        limit:this.limit, generation:(prior?.generation ?? 0) + 1, heights:new Map() };
+    }
+    const { heights, generation } = this.rowLayout;
+    if (heights.size > entries.length + PAGE) {
+      const active = new Set(entries.map(e => e.key));
+      for (const key of heights.keys()) if (!active.has(key)) heights.delete(key);
+    }
+    const margin = this.scrollMargin();
+    const bottom = this.contentH - this.off;
+    // Row heights exclude the Show earlier button above the first card.
+    // Keep its line and padding covered even at the end of a retained move.
+    const top = bottom - this.viewH - 32;
+    const rows = [];
+    let y = 10, gap = 0, measured = true;
+    const flush = () => {
+      if (gap) rows.push(div().flex_none().h(gap));
+      gap = 0;
+    };
+    // Keep interactive cards in the normal view. Unmeasured rows render once at full size.
+    for (let i = 0; i < entries.length; i++) {
+      const key = entries[i].key;
+      const height = heights.get(key);
+      // A new row shifts everything below it until layout reports its height.
+      if (height == null) measured = false;
+      if (measured && this.viewH && (y + height < top - margin || y > bottom + margin)) {
+        gap += height;
+      } else {
+        flush();
+        const card = render(entries[i], i, entries);
+        if (key == null) rows.push(card);
+        else rows.push(v_flex().id(`measure-${generation}-${key}`).flex_none().w_full()
+          .on_size_change(size => { heights.set(key, size.height / zoom); }).child(card));
+      }
+      if (measured) y += height;
+    }
+    flush();
+    return rows;
+  }
+
+  messages(t) {
     this.settle();
     const { start, ents } = this.shown();
     const shown = ents.slice(start);
@@ -3807,31 +3953,19 @@ export default class Chat extends View {
       });
     }
     const copyAtChange = new Map(), deferCopy = new Set();
-    for (let index = 0; index < shown.length; index++) {
-      if (shown[index].kind !== "changes") continue;
-      const reply = shown.slice(0, index).reverse().find(entry => entry.kind === "assistant" || entry.kind === "user");
-      if (reply?.kind === "assistant") { copyAtChange.set(shown[index].key, reply); deferCopy.add(reply.key); }
+    let reply;
+    for (const entry of shown) {
+      if (entry.kind === "assistant" || entry.kind === "user") reply = entry;
+      if (entry.kind === "changes" && reply?.kind === "assistant") {
+        copyAtChange.set(entry.key, reply);
+        deferCopy.add(reply.key);
+      }
     }
-    const rendered = withPending(shown, this.pending);
+    const rendered = this.pending.length ? withPending(shown, this.pending) : shown;
     const lastRendered = rendered.at(-1);
     const streamMt = !lastRendered ? 0 : ["assistant", "tools", "thinking"].includes(lastRendered.kind) ? 8 : 18;
     const runMt = streamText ? 8 : streamMt;
-    // The conversation sits in a centered column as wide as the message card.
-    const side = gutter(this.width);
-    const content = v_flex().id("content").when(!!uiFont, el => el.font_family(uiFont)).absolute().left(0).right(0).bottom(-this.off).px(side).py(10).gap(0)
-      .on_size_change((size, cx) => {
-        const height=size.height/(settings().zoom||1);
-        if (height === this.contentH) { this.anchorCard = false; return; }
-        // Position from the measured top, not the new bottom: height changes
-        // must not move the whole page for a frame before this correction.
-        if ((this.off > 0 || this.anchorCard) && this.contentH > 0 && !this.earlier) this.off += height - this.contentH;
-        this.anchorCard = false;
-        this.earlier = false;
-        this.grew = false;
-        this.contentH = height;
-        this.clamp();
-        cx.notify();
-      })
+    return v_flex().w_full().flex_none()
       .when(start > 0, (el) => el.child(h_flex().w_full().justify_center().child(
         div().id("earlier").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.earlier = true; this.limit += PAGE; this.cacheShown(cx); cx.notify(); })
@@ -3840,7 +3974,7 @@ export default class Chat extends View {
         .child(div().id("load-earlier-history").px(10).py(4).rounded(8).cursor_pointer().bg(t.surface).text_size(12).text_color(t.muted)
           .hover(style => style.bg(t.hover)).on_click((_e, cx) => this.loadEarlier(cx))
           .child(this.historyLoading ? "Loading earlier history…" : "Load earlier history"))))
-      .children(rendered.map((entry, index, entries) => {
+      .children(this.chatRows(rendered, (entry, index, entries) => {
         const previous = entries[index - 1];
         const tight = previous && ((["assistant", "tools", "thinking"].includes(previous.kind) && ["assistant", "tools", "thinking"].includes(entry.kind)) || entry.kind === "changes");
         const completed = entry.kind === "notice" && entry.event === "completed";
@@ -3860,20 +3994,74 @@ export default class Chat extends View {
               deferCopy.has(entry.key) ? "changes" : next?.kind === "notice" && next.event === "completed" ? "completed" : next?.kind));
       }))
       .when(Boolean(streamText), (el) => el.child(v_flex().w_full().mt(streamMt).child(this.entry({ kind: "assistant", text: streamText, key: "streaming" }, t, true))))
-      .when(Boolean(this.running), (el) => el.child(v_flex().w_full().mt(runMt).child(this.runningView(t))))
-;
+      .when(Boolean(this.running), (el) => el.child(v_flex().w_full().mt(runMt).child(this.runningView(t))));
+  }
 
-    const scroll = div().id("scroll").relative().flex_1().min_h(0).overflow_hidden()
+  scrollMargin() {
+    return Math.max(90, this.viewH / 6);
+  }
+
+  scrollBy(delta, cx) {
+    const before = this.off;
+    this.off += delta;
+    this.clamp();
+    if (this.off === before) return;
+    const quiet = 80;
+    this.scrollUntil = Date.now() + quiet;
+
+    // Only the offset, thumb and Latest button move on most wheel events.
+    // GPUI owns the two retained views. Elements cannot survive a render.
+    if (!this.viewport) {
+      const chat = this;
+      this.messageLayer = cx.new(class extends View {
+        render() {
+          chat.layerOffset = chat.off;
+          return chat.messages(theme());
+        }
+      });
+      this.viewport = cx.new(class extends View {
+        render() { return chat.scrollBody(theme(), chat.messageLayer); }
+      });
+    } else {
+      if (!this.scrolling || Math.abs(this.layerOffset - this.off) >= this.scrollMargin()) cx.notify(this.messageLayer);
+      cx.notify(this.viewport);
+    }
+    if (!this.scrolling) {
+      this.mountViewport = true;
+      cx.notify();
+      // Restore the normal interactive tree after the gesture. A single
+      // timer follows the last wheel event even if new text interrupts it.
+      if (this.scrollPending) return;
+      this.scrollPending = true;
+      const settle = cx => {
+        const delay = this.scrollUntil - Date.now();
+        if (delay > 0) return cx.timer.after(delay, settle);
+        this.scrollPending = false;
+        if (this.scrolling) cx.notify();
+      };
+      cx.timer.after(quiet, settle);
+    }
+  }
+
+  scrollBody(t, messages) {
+    // The conversation sits in a centered column as wide as the message card.
+    const side = gutter(this.width);
+    const content = v_flex().id("content").when(!!uiFont, el => el.font_family(uiFont)).absolute().left(0).right(0).bottom(-this.off).px(side).py(10).gap(0)
       .on_size_change((size, cx) => {
-        const zoom=settings().zoom||1;
-        const h=size.height/zoom,w=size.width/zoom;
-        if (this.viewH === h && this.width === w) return;
-        this.viewH = h; this.width = w; this.clamp(); cx.notify();
+        const height=size.height/(settings().zoom||1);
+        if (height === this.contentH) { this.anchorCard = false; return; }
+        // Position from the measured top, not the new bottom: height changes
+        // must not move the whole page for a frame before this correction.
+        if ((this.off > 0 || this.anchorCard) && this.contentH > 0 && !this.earlier) this.off += height - this.contentH;
+        this.anchorCard = false;
+        this.earlier = false;
+        this.grew = false;
+        this.contentH = height;
+        this.clamp();
+        cx.notify();
       })
-      .on_mouse_move(event => { this.chatBounds = event.bounds; })
-      .on_scroll_wheel((e, cx) => { this.off += e.delta.y/(settings().zoom||1); this.clamp(); cx.notify(); })
-      .child(content);
-
+      .child(messages);
+    const scroll = div().relative().size_full().child(content);
     // A thin scroll thumb, and a way back to the newest message.
     const max = this.contentH - this.viewH;
     if (max > 4 && this.viewH > 0) {
@@ -3884,8 +4072,27 @@ export default class Chat extends View {
     if (this.off > 40) {
       scroll.child(div().id("latest").absolute().bottom(12).right(16).px(10).py(5).rounded(12).cursor_pointer()
         .bg(t.popover).border_1().border_color(t.border).text_size(12).text_color(t.foreground)
-        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.off = 0; cx.notify(); }).child("↓ Latest"));
+        .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.scrollBy(-this.off, cx); }).child("↓ Latest"));
     }
+    return scroll;
+  }
+
+  body(t) {
+    // Any parent redraw (new text, search, resize, etc.) starts fresh.
+    // Keep wheel input and overlays on the parent even while moving.
+    this.scrolling = !!this.mountViewport;
+    this.mountViewport = false;
+    const scroll = div().id("scroll").relative().flex_1().min_h(0).overflow_hidden()
+      .on_size_change((size, cx) => {
+        const zoom=settings().zoom||1;
+        const h=size.height/zoom,w=size.width/zoom;
+        if (this.viewH === h && this.width === w) return;
+        this.viewH = h; this.width = w; this.clamp(); cx.notify();
+      })
+      .on_mouse_move(event => { this.chatBounds = event.bounds; })
+      .on_scroll_wheel((e, cx) => this.scrollBy(e.delta.y / (settings().zoom || 1), cx))
+      .child(this.scrolling ? this.viewport : this.scrollBody(t, this.messages(t)));
+
     if (!this.t && !this.pending.length) {
       const term = this.terminal(), name = AGENTS[agentKind(term)] ?? "The agent";
       const asking = Boolean(this.screen) && (term?.status === "blocked" || Boolean(parsePrompt(this.screen)));
@@ -4074,7 +4281,7 @@ export default class Chat extends View {
     }
     const ctx=this.t?.context;
     const compact=n=>n>=1000000?(n/1000000).toFixed(1)+"M":n>=1000?(n/1000).toFixed(1)+"k":String(n);
-    return h_flex().w_full().justify_center().child(h_flex().id("usage").w_full().max_w(CHAT_WIDTH).h(23).px(6).rounded(6)
+    return h_flex().w_full().justify_center().child(h_flex().id("usage").w_full().h(23).px(6).rounded(6)
       .text_size(11.5).text_color(t.muted).items_center().gap(12).cursor_pointer().hover(s=>s.bg(t.hover))
       .on_click((_,cx)=>{if(this.t)this.hostCard("usage",cx);else this.loadUsageLimits(this.terminal(),this.current().kind,cx,true);})
       .child(div().font_medium().text_color(t.foreground).child("Usage"))
@@ -4091,17 +4298,15 @@ export default class Chat extends View {
     const working = status === "working";
     const tuiQueued = this.visibleTuiQueued();
     const totalQueued = this.outbox.visibleItems.length + tuiQueued.length;
-    const hasQueueError = this.outbox.visibleItems.some(item => item.state === "error");
-    const inlineQueue = working && !this.dialog && totalQueued > 0
-      && !Boolean(this.outboxExpanded ?? (hasQueueError || tuiQueued.length > 0));
     const typed = Boolean(this.input.value().trim()) || this.attach.length > 0;
     // A command chosen from the menu: what it takes, under the message box.
-    const chosen = !this.dialog && !this.slash() && this.input.content().tokens.length > 0 ? this.typedCommand() : null;
+    const slash = this.slash();
+    const chosen = !this.dialog && !slash && this.input.content().tokens.length > 0 ? this.typedCommand() : null;
     const stop = working && !typed && !this.dialog;
     const ctxBadge = !this.dialog && !this.presentation ? this.contextBadge(t) : null;
     const waitingReply = Boolean(this.t?.hasOpenQuestion?.());
     const reportMsg = this.current().kind === "agy" ? null : term.report?.msg;
-    const showWorkingRow = working && (waitingReply || !this.running || inlineQueue || (reportMsg && reportMsg !== this.running.title));
+    const showWorkingRow = working && (waitingReply || !this.running || (reportMsg && reportMsg !== this.running.title));
     const workingText = waitingReply
       ? (reportMsg ? `${reportMsg} · Waiting for your reply (sends now)` : "Waiting for your reply — next message sends now")
       : (reportMsg || "Working…");
@@ -4111,16 +4316,16 @@ export default class Chat extends View {
       .on_click((event, cx) => { cx.stop_propagation(); action(event, cx); }).child(text);
     const remote = !this.dialog && machineOf(this.term);
     const focusComposer = (_event, cx) => { cx.stop_propagation(); this.input.focus(); cx.notify(); };
-    const card = v_flex().id("composer-card").w_full().max_w(CHAT_WIDTH).flex_none().rounded(19).border(1).border_color(this.inputFocused ? t.input : t.border)
+    const card = v_flex().id("composer-card").w_full().flex_none().rounded(19).border(1).border_color(this.inputFocused ? t.input : t.border)
       .on_click(focusComposer)
       .bg(t.background).shadow_sm()
       .when(this.attach.length > 0, (el) => el.child(h_flex().px(12).pt(12).gap(8).flex_wrap()
         .on_click((_event, cx) => cx.stop_propagation())
         .children(this.attach.map((attachment, index) => this.attachmentPreview(attachment, index, t)))))
       .child(div().id("composer").w_full()
-        .when(Boolean(this.slash()), (el) => el.key_context(this.slash().nav ? "ChatMenuNav" : "ChatMenu"))
-        .when(!this.slash() && (Boolean(this.emojiMenu()) || Boolean(this.mentionMenu())), (el) => el.key_context("ChatMenu"))
-        .when(!this.slash() && this.panelLive(), (el) => el.key_context("ChatPanel"))
+        .when(Boolean(slash), (el) => el.key_context(slash.nav ? "ChatMenuNav" : "ChatMenu"))
+        .when(!slash && (Boolean(this.emojiMenu()) || Boolean(this.mentionMenu())), (el) => el.key_context("ChatMenu"))
+        .when(!slash && this.panelLive(), (el) => el.key_context("ChatPanel"))
         .on_action("chat_menu_up", (_e, cx) => this.menuKey({ keystroke: "up" }, cx))
         .on_action("chat_menu_down", (_e, cx) => this.menuKey({ keystroke: "down" }, cx))
         .on_action("chat_menu_left", (_e, cx) => this.menuKey({ keystroke: "left" }, cx))
@@ -4151,95 +4356,89 @@ export default class Chat extends View {
           .child(stop ? div().size(12).flex_none().rounded(2).bg(t.solid_foreground) : svg("mods/chat/icons/send.svg").size(17))));
     return v_flex().flex_none().bg(t.background).rounded_b(9).overflow_hidden().px(this.width<410?7:14).pb(4).gap(5)
       .when(Boolean(this.t?.issue?.usage), el => el.child(h_flex().w_full().justify_center().child(
-        h_flex().w_full().max_w(CHAT_WIDTH).px(10).py(8).gap(8).items_center().rounded(8).border_1().border_color(t.blocked)
+        h_flex().w_full().px(10).py(8).gap(8).items_center().rounded(8).border_1().border_color(t.blocked)
           .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked)
             .tooltip(this.t.issue.message).child("Usage limit reached · queued messages are paused"))
           .child(this.button("usage-terminal", "Show TUI", (_e, cx) => this.showTerminal(cx), t)))))
-      .when(showWorkingRow, (el) => el.child(h_flex().w_full().justify_center().child(h_flex().w_full().max_w(CHAT_WIDTH).px(6).gap(8).items_center().text_size(12).text_color(waitingReply ? t.blocked : t.muted)
+      .when(showWorkingRow, (el) => el.child(h_flex().w_full().justify_center().child(h_flex().w_full().px(6).gap(8).items_center().text_size(12).text_color(waitingReply ? t.blocked : t.muted)
         .child(div().flex_none().text_color(t.working).frames(SPINNER, 90))
-        .child(div().flex_1().min_w(0).truncate().child(workingText))
-        .when(inlineQueue, row => row.child(this.outboxView(t, true))))))
+        .child(div().flex_1().min_w(0).truncate().child(workingText)))))
       .when((status === "blocked" || Boolean(this.idleAsk)) && Boolean(this.t), (el) => el.child(h_flex().w_full().justify_center()
-        .child(div().w_full().max_w(CHAT_WIDTH).child(this.promptBox("The agent is asking:", t)))))
+        .child(div().w_full().child(this.promptBox("The agent is asking:", t)))))
       .when(Boolean(this.error), (el) => el.child(h_flex().w_full().justify_center()
-        .child(div().w_full().max_w(CHAT_WIDTH).px(6).text_size(11.5).text_color(t.blocked).child(this.error))))
+        .child(div().w_full().px(6).text_size(11.5).text_color(t.blocked).child(this.error))))
       .when(!this.dialog && this.outbox.failedItems.length > 0, el => el.child(this.failedSendsView(t)))
-      .when(!this.dialog && totalQueued > 0 && !inlineQueue, el => el.child(this.outboxView(t)))
+      .when(!this.dialog && totalQueued > 0, el => el.child(this.outboxView(t)))
       .when(!!ctxBadge,el=>el.child(ctxBadge))
       .child(h_flex().w_full().justify_center().child(card));
   }
 
-  // The / menu over the message box: the commands that match what's typed,
-  // a window of them around the highlighted one.
+  // Only paint visible rows. A pointer entering a row never moves the list.
   commandMenu(t) {
-    const { rows, pickable, sel, nav } = this.slash();
-    const KICON = { app: "settings", harness: "terminal", skill: "scroll", plugin: "plugin", mcp: "plug" };
-    const icon = (name, on) => svg(`mods/chat/icons/${name}.svg`).size(15).flex_none().text_color(on ? t.foreground : t.dim);
-    const hover = (i) => (on, cx) => { if (on && this.menuSel !== i) { this.menuSel = i; cx.notify(); } };
-    const shell = (id, i) => h_flex().id(id).px(10).py(6).gap(10).rounded(8).items_center().cursor_pointer()
-      .bg(i === sel ? t.selected : t.popover).on_hover(hover(i)).on_mouse_down("left", (_e, cx) => cx.stop_propagation());
-    const draw = (r, i) => {
-      if (r.type === "header") return div().px(10).pt(6).pb(3).text_size(11).font_semibold().text_color(t.dim).child(r.label);
-      if (r.type === "sep") return div().h(1).mx(6).my(4).bg(t.border);
-      if (r.type === "back") return h_flex().id("menu-back").px(8).py(5).gap(6).items_center().rounded(8).cursor_pointer().text_size(12).font_semibold().text_color(t.muted)
-        .hover((s) => s.bg(t.hover)).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { this.menuSub = null; this.menuSel = 0; this.input.focus(); cx.notify(); })
-        .child(svg("mods/chat/icons/back.svg").size(14).text_color(t.dim)).child(r.label);
-      const on = i === sel;
-      if (r.type === "sub" || r.type === "action") return shell(`menu-${r.id}`, i).on_click((_e, cx) => { this.choose(r, cx); this.input.focus(); })
-        .child(icon(r.icon, on)).child(div().flex_1().text_size(13).child(r.label))
-        .when(Boolean(r.detail), (el) => el.child(div().text_size(12).text_color(t.dim).child(r.detail)))
-        .when(r.type === "sub", (el) => el.child(svg("mods/chat/icons/chevron.svg").size(13).text_color(t.dim)));
-      if (r.type === "model") {
-        const current = this.current().model;
-        const here = r.m.id !== "default" && (r.m.id === current || r.m.resolved === current);
-        return shell(`menu-m-${r.m.id}`, i).on_click((_e, cx) => this.choose(r, cx))
-          .child(div().w(14).flex_none().text_color(t.accent).child(here ? "✓" : ""))
-          .child(div().flex_none().text_size(13).child(r.m.name))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(r.m.desc ?? ""));
-      }
-      if (r.type === "session") return shell(`menu-s-${r.s.id}`, i).on_click((_e, cx) => this.choose(r, cx))
-        .child(div().flex_1().min_w(0).truncate().text_size(13).child(r.s.title))
-        .child(div().flex_none().text_size(12).text_color(t.dim).child(r.s.when));
-      if (r.type === "mode") {
-        const now = this.current().mode;
-        return shell(`menu-p-${r.mode.id}`, i).on_click((_e, cx) => this.choose(r, cx))
-          .child(div().w(14).flex_none().text_color(t.accent).child(now === r.mode.id ? "✓" : ""))
-          .child(div().flex_none().text_size(13).child(r.mode.label))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(r.mode.desc));
-      }
-      const c = r.c;
-      return shell(`cmd-${i}`, i).on_click((_e, cx) => this.choose(r, cx))
-        .child(icon(KICON[c.kind] ?? "terminal", on))
-        .child(h_flex().flex_none().max_w(nav ? 250 : Math.min(320, Math.max(160, this.width * 0.32))).gap(6).items_baseline().overflow_hidden()
-          .child(div().flex_none().text_size(13).font_medium().text_color(t.foreground).child(`/${c.label ?? c.name}`))
-          .when(!nav && Boolean(c.hint), (el) => el.child(div().min_w(0).truncate().text_size(12).text_color(t.dim).child(c.hint))))
-        .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(on ? t.foreground : t.muted).child(c.desc))
-        .when(!nav && c.aliases.length > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.aliases.map((a) => `/${a}`).join(" "))))
-        .when(!nav && Boolean(c.picker) && !c.action, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("picker")));
+    const {rows,pickable,sel,filter} = this.slash();
+    const narrow = this.width < 490;
+    const card = v_flex().id("cmd-menu").w_full().max_w(780).min_w(0).p(5).rounded(10)
+      .border_1().border_color(t.border).bg(t.popover).shadow_md().text_color(t.foreground);
+    const select = section => (_e,cx) => {
+      this.menuSub = null;
+      this.menuFilter = section;
+      this.menuSel = 0;
+      this.menuCache = null;
+      this.input.focus();
+      cx.notify();
     };
-    // Long lists show a window around the highlighted row.
-    const MAX = 9;
-    const idx = new Map(pickable.map((r, i) => [r, i]));
-    const head = rows.filter((r) => r.type === "back");
-    const body = rows.filter((r) => r.type !== "back");
-    let shown = body;
-    if (pickable.length > MAX + 1 && body.every((r) => idx.has(r))) {
-      const start = Math.max(0, Math.min(sel - Math.floor(MAX / 2), body.length - MAX));
-      shown = body.slice(start, start + MAX);
+    const header = h_flex().h(30).flex_none().gap(2).items_center().border_b(1).border_color(t.border);
+    if (filter) {
+      for (const section of ["All","Skills","Commands"]) {
+        if (!this.menuCache.hasSkills && section!=="All") continue;
+        const on = section === filter;
+        header.child(div().id("cmd-section-"+section).px(narrow?5:9).py(4).rounded(5).cursor_pointer()
+          .text_size(12).text_color(on?t.accent:t.muted).when(on,e=>e.bg(t.selected).font_semibold())
+          .hover(e=>e.bg(t.hover)).on_mouse_down("left",(_,cx)=>cx.stop_propagation())
+          .on_click(select(section)).child(section));
+      }
+      header.child(div().flex_1());
+      if (this.width>390) header.child(div().pr(8).text_size(11).text_color(t.muted)
+        .child(this.menuFor==="/"?"Type to filter":pickable.length+(pickable.length===1?" match":" matches")));
+    } else {
+      header.id("menu-back").px(7).gap(6).cursor_pointer().on_click(select("All"))
+        .child(svg("mods/chat/icons/back.svg").size(14).text_color(t.muted))
+        .child(div().text_size(12).font_semibold().child(rows[0].label));
     }
-    const empty = this.menuSub === "resume" && !pickable.length
-      ? div().px(10).py(8).text_size(12.5).text_color(t.muted).child(this.sessions ? "No earlier conversations in this folder." : "Looking for conversations…") : null;
-    const card = v_flex().id("cmd-menu").p(6).gap(1).rounded(14).border_1().border_color(t.border).bg(t.popover).shadow_md()
-      .when(nav && !this.menuSub, (el) => el.w(420)).when(!nav || Boolean(this.menuSub), (el) => el.w_full())
-      .children([...head, ...shown].map((r) => draw(r, idx.get(r) ?? -1)))
-      .when(Boolean(empty), (el) => el.child(empty))
-      .when(!nav || Boolean(this.menuSub), (el) => el.child(h_flex().px(10).pt(6).pb(2).gap(12).text_size(11).text_color(t.dim)
-        .child(div().flex_1().child(pickable.length > MAX + 1 ? `${sel + 1} of ${pickable.length}` : ""))
-        .child(nav ? "↑↓ choose · ← back · Enter pick · Esc close" : "↑↓ choose · Tab or Enter pick · Esc close")));
-    return h_flex().w_full().max_w(CHAT_WIDTH).child(card);
+    card.child(header);
+    if (!pickable.length) return card.child(div().px(9).py(8).text_size(12).text_color(t.muted)
+      .child(filter?"No matches in "+filter+".":this.sessions?"No earlier conversations in this folder.":"Looking for conversations…"));
+    const selected = filter ? null : this.current();
+    const key = r => r.c?.name ?? r.m?.id ?? r.s?.id ?? r.mode?.id;
+    const h = this.menuRowHeight = narrow ? 44 : 30;
+    const count = Math.max(1, Math.min(narrow?6:9, Math.floor(((this.viewH||400)-70)/h)));
+    const render = (r,i) => {
+      const c = r.c, on = i === sel;
+      const name = c ? "/"+(c.label||c.name) : r.m?.name ?? r.s?.title ?? r.mode?.label;
+      const desc = (c?.desc ?? r.m?.desc ?? r.s?.when ?? r.mode?.desc ?? "").replace(/\s+/g," ").trim()
+        .replaceAll("&lt;","<").replaceAll("&gt;",">").replaceAll("&amp;","&");
+      const hint = [name,c?.hint,desc,...(c?.aliases||[]).map(a=>"/"+a)].filter(Boolean).join("\n");
+      const current = r.m ? selected?.model && [r.m.id,r.m.resolved].includes(selected.model) : r.mode && r.mode.id===selected?.mode;
+      const row = (narrow?v_flex():h_flex()).id("cmd-row-"+key(r)).h(h).w_full().px(9).rounded(5)
+        .when(narrow,e=>e.justify_center()).cursor_pointer().bg(on?t.selected:t.popover).hover(e=>e.bg(t.hover)).tooltip(hint)
+        .when(!narrow,e=>e.gap(10).items_center());
+      row.child(div().min_w(0).truncate().text_size(13).font_bold()
+        .text_color(on?t.accent:t.foreground)
+        .when(!narrow,e=>e.w(r.s?"72%":"26%").flex_none())
+        .child((current?"✓ ":"")+name));
+      if(desc) row.child(div().min_w(0).truncate().text_size(12).text_color(t.muted)
+        .when(!narrow,e=>e.flex_1()).child(c?commandSummary(c,desc):desc));
+      return row;
+    };
+    const list = v_virtual_list("slash-list",pickable.length,h,i=>String(key(pickable[i])),
+      range=>pickable.slice(range.start,range.end).map((r,i)=>render(r,range.start+i)))
+      .size_full().track_scroll(this.menuScroll).on_item_click((id,cx)=>{
+        const row = pickable.find(r=>String(key(r))===id);
+        if(row)this.choose(row,cx);
+      });
+    return card.child(v_flex().relative().w_full().h(h*Math.min(count,pickable.length))
+      .child(list).when(pickable.length>count,e=>e.child(Scrollbar.vertical("slash-list").viewport_from_layout().absolute().inset_0())));
   }
-
 
   // The + button: the system's file picker.
   pickFiles(cx) {
@@ -4279,6 +4478,7 @@ export default class Chat extends View {
     }
     const t = theme();
     const term = this.term ? this.terminal() : null;
+    this.focusRequest(cx);
     this.refreshOnStatus(cx,term);
     this.syncAsking?.();
     if (!this.dialog && !this.term) {

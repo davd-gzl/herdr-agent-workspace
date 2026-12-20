@@ -7,7 +7,7 @@ const names={claude:"Claude",codex:"Codex",vibe:"Vibe",broker:"Broker"};
 const row=()=>h_flex().items_center().flex_none().gap(5);
 const wrap=(s,wide=false)=>String(s).replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g,c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0")).replace(wide?/(\S{48})(?=\S)/gu:/(\S{23})(?=\S)/gu,"$1\u200b");
 async function api(...args){
-  const r=await exec(home()+"/.config/herdr-app/mods/workspace-plus/bin/ws-session",args,{timeout:4000});
+  const r=await exec(home()+"/.config/herdr-app/mods/workspace-plus/bin/ws-session",args,{timeout:args[0]==="push-diff"?20000:4000});
   if(r.code!==0)throw Error("Request no longer available");
   return JSON.parse(r.stdout);
 }
@@ -15,7 +15,27 @@ const icon=(key,size=14)=>svg("mods/workspace-chrome/"+key+".svg").size(size).fl
 const gap=()=>div().flex_1().min_w(0);
 const expired=q=>q.seconds!=null&&q.seconds<=0; // Pre-upgrade sessions only
 const agent=q=>[names[q.agent]||q.agent,q.address].filter(Boolean).join(" · ");
+// The broker uses one title for both ws-pr operations. Keep it for request identity.
+// Derive display text only from the one unambiguous pr-body.md target.
+const prRequest="Open or update a pull request";
+function draftAction(details){
+  const parts=details.split(/^== /m).slice(1).filter(p=>/^pr-body\.md\r?\n/.test(p));
+  if(parts.length!==1)return "";
+  const matches=[...parts[0].matchAll(/^Target: https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(\S+)[ \t]*\r?$/gm)];
+  if(matches.length!==1||!/^## Body\r?$/m.test(parts[0]))return "";
+  const [match]=matches;
+  if(match.index>parts[0].search(/^## Body\r?$/m))return "";
+  const num=/^pull\/(\d+)$/.exec(match[2]);
+  if(num)return "Update "+match[1]+"#"+num[1];
+  const compare=/^compare\/([^\s?]+?)\.\.\.[^:]+:[^:]+:[^?]+/.exec(match[2]);
+  return compare?"Open PR in "+match[1]+" → "+compare[1]:"";
+}
+const displayTitle=q=>q.action||(q.title===prRequest?"Pull request · check target":q.title);
 function destination(title){
+  const pair=/^Push to ([\w.-]+\/[\w.-]+) \((private|PUBLIC)\), branch ([\w./-]+) then update ([\w.-]+\/[\w.-]+#\d+) \((private|PUBLIC)\)$/.exec(title);
+  // A paired request stands alone. Only a full preview offers approval.
+  if(pair)return {kind:"push",target:"Push to "+pair[1],branch:pair[3],visibility:pair[2],public:pair[2]==="PUBLIC",
+    edit:pair[4],upstream:pair[5],fork:pair[1]};
   const push=/^Push to ([\w.-]+\/[\w.-]+) \((private|PUBLIC)\), branch ([\w./-]+)$/.exec(title);
   if(push)return {repo:push[1],kind:"push",target:"Push to "+push[1],branch:push[3],visibility:push[2],public:push[2]==="PUBLIC"};
   const comment=/^Comment on ([\w.-]+\/[\w.-]+)#(\d+)$/.exec(title);
@@ -26,6 +46,7 @@ function destination(title){
 function pendingTask(requests){
   if(requests.length!==1)return "";
   const title=requests[0].title,d=destination(title);
+  if(d.edit)return "Update "+d.edit;
   if(d.kind==="push")return "Push · "+d.repo+" → "+d.branch;
   const match=/^(Comment on|Merge) [\w.-]+\/([\w.-]+#\d+)(?: \(\w+\))?$/.exec(title);
   return match?(d.merge?"Merge":"Comment")+" · "+match[2]:"";
@@ -43,13 +64,14 @@ function sidebarItems(list,active){
 }
 function section(q){
   const d=destination(q.title);
-  return d.repo||(d.merge?"Merges":"Other requests");
+  return d.fork||d.repo||(d.merge?"Merges":"Other requests");
 }
 export function openPermissions(id){
   openOverlay({mod:"workspace-plus",kind:"dialog",width:.93,height:.88,props:{inbox:true,request:id||"",active:currentPane()}});
 }
 export class Permissions {
   constructor(cx,p=null){
+    this.actions=new Map();
     this.rows=[];this.p=p;this.query="";this.first=p?.request;this.order=new Map();
     if(p){
       this.active=p.active||currentPane();
@@ -69,18 +91,33 @@ export class Permissions {
     cx.timer.every(1200,cx=>this.poll(cx));
   }
   items(query=this.query){
-    return this.rows.flatMap(r=>r.requests.map(q=>({...q,agent:r.agent,address:r.address})))
-      .filter(q=>!query||(agent(q)+" "+q.title).toLowerCase().includes(query))
+    return this.rows.flatMap(r=>r.requests.map(q=>({...q,action:this.actions.get(q.id),agent:r.agent,address:r.address})))
+      .filter(q=>!query||(agent(q)+" "+displayTitle(q)).toLowerCase().includes(query))
       .sort((a,b)=>(this.order?.get(a.id)??Infinity)-(this.order?.get(b.id)??Infinity)||(a.created||0)-(b.created||0)||a.id.localeCompare(b.id));
   }
   poll(cx){
     if(standalone()||this.polling||this.sending)return;
     this.polling=true;
     const epoch=this.epoch;
+    let changed=true;
     cx.spawn(async cx=>{
       try{
         const rows=await api("list");
         if(epoch!==this.epoch)return;
+        const drafts=rows.flatMap(r=>r.requests.filter(q=>q.title===prRequest));
+        for(const key of this.actions.keys())if(!drafts.some(q=>q.id===key))this.actions.delete(key);
+        for(const q of drafts){
+          if(this.actions.has(q.id))continue;
+          try{
+            const d=await api("details",q.id);
+            if(epoch!==this.epoch)return;
+            if(d.id===q.id&&d.title===q.title)this.actions.set(q.id,draftAction(d.details));
+          }catch{} // An expired draft cannot block the rest of the inbox.
+        }
+        if(epoch!==this.epoch)return;
+        const signature=JSON.stringify([rows,[...this.actions],currentPane()]);
+        changed=this.offline||signature!==this.lastSignature;
+        this.lastSignature=signature;
         this.rows=rows;this.offline=false;
         // Keep existing rows stable while other sessions enqueue requests.
         this.order=new Map(this.items("").map((q,index)=>[q.id,index]));
@@ -92,7 +129,7 @@ export class Permissions {
         const count=this.items().length;
         if(count!==shared("workspace.requests"))setShared("workspace.requests",count);
       }catch{if(epoch!==this.epoch)return;this.offline=true;this.rows=[];this.selected=null;this.checked?.clear();this.details?.clear();}
-      finally{this.polling=false;cx.notify();}
+      finally{this.polling=false;if(this.p||changed)cx.notify();}
     });
   }
   groups(){
@@ -141,7 +178,13 @@ export class Permissions {
       try{
         const d=await api("details",q.id);
         if(d.id!==q.id||d.title!==q.title||typeof d.details!=="string")throw Error();
-        if(this.details.get(q.id)===loading)this.details.set(q.id,d);
+        if(this.details.get(q.id)!==loading)return;
+        this.details.set(q.id,d);
+        // Render the broker's original request immediately, even if a checkout is unavailable.
+        if(destination(q.title).kind==="push"&&/^Commits:\n[0-9a-f]{4,40} .*\n[0-9a-f]{4,40} /m.test(d.details)){
+          cx.notify();
+          try{d.summary=await api("push-summary",q.id);}catch{}
+        }
       }catch{loading.failed=true;}
       cx.notify();
     });
@@ -179,6 +222,8 @@ export class Permissions {
   }
   decide(batch,choice,cx){
     if(this.sending||this.offline||!batch.length)return;
+    if(choice==="allow"&&batch.some(q=>destination(q.title).edit&&
+        (!this.p||batch.length!==1||!this.details.get(q.id)?.details?.includes("\n\nPR edit after push\n"))))return;
     // Revalidate the exact displayed set. A refresh must never substitute a new request.
     const live=this.p?this.targets():sidebarItems(this.items(),currentPane());
     if(this.p&&live.length!==batch.length)return;
@@ -210,11 +255,12 @@ export class Permissions {
   }
   controls(t,batch,small){
     const q=batch[0],n=batch.length;
-    const kind=destination(q.title).kind;
+    const action=destination(q.title),kind=action.kind;
+    if(small && action.edit)return icon("chevron-right",15);
     const noun=kind&&batch.every(x=>destination(x.title).kind===kind)?(kind==="push"?" pushes":" comments"):" requests";
     const button=allow=>{
-      const choice=allow?"allow":"deny",label=n>1?(allow?"Allow "+n+noun:"Deny "+n):allow?(destination(q.title).merge?"Allow merge":"Allow once"):"Deny";
-      const title=n>1?label+" · "+section(q):label+" · "+agent(q)+" · "+q.title;
+      const choice=allow?"allow":"deny",label=n>1?(allow?"Allow "+n+noun:"Deny "+n):allow?(action.edit?"Allow push + update":action.merge?"Allow merge":"Allow once"):"Deny";
+      const title=n>1?label+" · "+section(q):label+" · "+agent(q)+" · "+displayTitle(q);
       const b=row().id(choice+"-"+batch.map(x=>x.id).join(",")).justify_center().rounded(6).accessibility_label(title).tooltip(title);
       if(small)b.size(24).text_color(allow?(settings().dark?"#6ddba0":"#137849"):(settings().dark?"#ff9994":"#b63834"))
         .child(icon(allow?"check":"x",15));
@@ -262,12 +308,12 @@ export class Permissions {
     const d=destination(q.title);
     const info=row().gap(4).text_size(11).text_color(active?t.accent:t.muted).child(this.agentLink(t,q,"sidebar"));
     if(d.visibility)info.child(div().text_color(d.public?t.blocked:t.muted).child("· "+d.visibility));
-    const title=d.branch?d.target+" → "+d.branch:q.title;
+    const title=d.edit?"Push "+d.branch+" → update "+d.edit:d.branch?d.target+" → "+d.branch:displayTitle(q);
     return v_flex().id("request-"+q.id).flex_none().py(3)
       .when(!active,e=>e.border_t(1).border_color(t.border))
       .when(active,e=>e.bg(t.selected).border_l(2).border_color(t.accent).pl(5).rounded(4))
       .cursor_pointer().hover(e=>e.text_color(t.accent)).on_click(()=>openPermissions(q.id))
-      .accessibility_label("Review "+q.title)
+      .accessibility_label("Review "+displayTitle(q))
       .child(row().child(div().min_w(0).flex_1().child(info)).child(this.controls(t,[q],true)))
       .child(div().line_height("16px").font_medium().child(wrap(title)));
   }
@@ -275,17 +321,18 @@ export class Permissions {
     const list=this.items();
     const old=agents().filter(a=>a.pane&&!this.rows.some(r=>a.address===r.address));
     const muted=s=>div().flex_none().text_size(11).text_color(t.muted).child(s);
+    const scope=this.rows.filter(r=>r.address).map(agent);
+    const hint="All permissions    Ctrl Alt P"+(scope.length?"\nAsk every time · "+scope.join(", "):"");
     const box=v_flex().min_h(0).px(8).gap(1).py(2).flex_none()
-      .child(row().id("all-permissions").h(25).cursor_pointer().tooltip("All permissions    Ctrl Alt P")
+      .child(row().id("all-permissions").h(25).cursor_pointer().tooltip(hint)
         .on_click(()=>openPermissions()).hover(e=>e.text_color(t.accent))
         .child(div().font_semibold().child("Permissions")).child(gap())
         .child(div().text_color(list.length?t.blocked:t.muted).text_size(11).child(this.offline?"Offline":list.length>2?"View all "+list.length:list.length?list.length+" pending":"No requests"))
         .child(icon("chevron-right",12)));
     if(this.error)box.child(muted(this.error));
     if(this.offline)return box;
-    const scope=this.rows.filter(r=>r.address).map(r=>r.address);
     const rows=v_flex().id("publish-queue").max_h(204).overflow_y_scrollbar().mode("hover");
-    if(scope.length&&!list.length)rows.child(muted("Ask every time · "+scope.join(", ")));
+
     const active=currentPane();
     for(const q of sidebarItems(list,active))rows.child(this.compact(t,q,!!active&&active===q.address));
     for(const a of agents().filter(a=>a.pane&&a.status==="blocked"&&!list.some(q=>q.address===a.address)))
@@ -297,8 +344,8 @@ export class Permissions {
   }
   requestRow(t,q){
     const d=destination(q.title),on=this.checked.has(q.id),active=!!this.active&&q.address===this.active;
-    const title=d.branch?"Push → "+d.branch:d.target;
-    const cell=row().id("pick-"+q.id).tooltip(q.title).px(6).py(3).gap(6).rounded(6).cursor_pointer()
+    const title=d.edit?"Push + update "+d.edit:d.branch?"Push → "+d.branch:q.title===prRequest?displayTitle(q):d.target;
+    const cell=row().id("pick-"+q.id).tooltip(displayTitle(q)).px(6).py(3).gap(6).rounded(6).cursor_pointer()
       .when(on||(!this.manual&&this.selected===q.id),e=>e.bg(t.selected))
       .when(this.manual&&!on&&this.selected===q.id,e=>e.bg(t.hover))
       .when(active,e=>e.border_l(2).border_color(t.accent))
@@ -315,15 +362,95 @@ export class Permissions {
         .when(active,r=>r.child(div().text_color(t.accent).child("· active chat")))
         .when(!!d.visibility,r=>r.child(div().text_color(d.public?t.blocked:t.muted).child("· "+d.visibility)))));
   }
+  showDiff(q,cx,sha){
+    const detail=this.details.get(q.id);
+    if(detail?.id!==q.id||detail.opening||this.sending)return;
+    detail.opening=true;
+    detail.diffError="";
+    cx.notify();
+    cx.spawn(async cx=>{
+      try{
+        const preview=await api("push-diff",q.id,...(sha?[sha]:[]));
+        if(this.details.get(q.id)!==detail||!this.rows.some(r=>r.requests.some(x=>x.id===q.id)))return;
+        const result=await exec("code",[preview.path],{cwd:home()});
+        if(result.code!==0)detail.diffError="VS Code couldn’t open the patch.";
+      }catch{detail.diffError="Can’t match these commits to a local checkout. The request may have ended.";}
+      finally{detail.opening=false;cx.notify();}
+    });
+  }
   preview(t,q){
     const detail=this.details.get(q.id),d=destination(q.title);
     const card=v_flex().flex_none().gap(5).py(7).border_b(1).border_color(t.border)
-      .child(row().child(div().flex_1().min_w(0).font_semibold().child(wrap(d.branch?"Push → "+d.branch:d.target)))
+      .child(row().child(div().flex_1().min_w(0).font_semibold().child(wrap(d.branch?"Push → "+d.branch:q.title===prRequest?displayTitle(q):d.target)))
         .child(row().text_size(11.5).text_color(t.muted).child(this.agentLink(t,q,"preview"))));
     if(d.visibility)card.child(div().font_semibold().text_size(12).text_color(d.public?t.blocked:t.muted).child(d.public?"Public repository":"Private repository"));
+    const marker="\n\nPR edit after push\n";
+    const editAt=d.edit&&detail?.details?detail.details.indexOf(marker):-1;
+    const body=editAt<0?detail?.details:detail.details.slice(0,editAt);
+    const addEdit=()=>{
+      if(!d.edit)return;
+      const heading=row().flex_wrap().border_t(1).border_color(t.border).pt(6)
+        .child(div().font_semibold().child(wrap("Then update "+d.edit)))
+        .child(div().text_size(12).text_color(d.upstream==="PUBLIC"?t.blocked:t.muted).child(d.upstream));
+      if(editAt<0){card.child(heading);return;}
+      const draft=detail.details.slice(editAt+marker.length);
+      const parts=/^== pr-body\.md\nTarget: (https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+))\n+## Title\n+([^\n]+)\n+## Body\n([\s\S]*)$/.exec(draft);
+      if(parts&&parts[2]+"#"+parts[3]===d.edit){
+        card.child(heading.id("edit-"+q.id).tooltip("pr-body.md · "+parts[1]));
+        card.child(div().font_semibold().child(wrap(parts[4],true)))
+          .child(div().line_height("19px").child(wrap(parts[5],true)));
+      }else card.child(heading).child(div().line_height("19px").child(wrap(draft,true)));
+    };
+    const log=d.kind==="push"&&detail?.id===q.id&&/(?:^|\n)Commits:\n([\s\S]*?)\n\nFiles \(\d+\):\n/.exec(body);
+    if(log){
+      const lines=log[1].split("\n"),count=lines.filter(line=>/^[0-9a-f]{4,40}( |$)/.test(line)).length;
+      if(count){
+        const many=count>1;
+        const summary=detail.summary;
+        if(summary?.base){
+          const {base,tip,branch,files,added,removed,merges,imported,direct}=summary;
+          const parts=[direct&&direct+(direct===1?" direct commit":" direct commits"),merges+(merges===1?" merge":" merges")+(imported?" brought in "+imported+(imported===1?" commit":" commits"):"")].filter(Boolean);
+          card.child(div().text_color(t.muted).child(parts.join(" · ")));
+          const label="Compare with "+(branch||base.slice(0,9))+" · "+files+(files===1?" file":" files");
+          card.child(row().id("base-"+q.id).cursor_pointer().text_color(t.accent).font_semibold()
+            .child(wrap(label)+(added!=null?"  +"+added+" −"+removed:""))
+            .tooltip("Open in VS Code · last merged parent "+base.slice(0,9)+" to "+tip.slice(0,9)+" · excludes merged history")
+            .on_click((e,cx)=>{cx.stop_propagation();this.showDiff(q,cx,"base-"+base+"-"+tip);}));
+        }
+        const button=row().text_color(t.accent);
+        if(count<=250)button.id("diff-"+q.id).cursor_pointer()
+          .child(detail.opening?"Preparing diff…":(summary?.base?"Full push in VS Code":"View diff in VS Code")+(many?" · "+count+" commits":""))
+          .tooltip("Read the listed commits · excludes commits already held by the default branch")
+          .on_click((e,cx)=>{cx.stop_propagation();this.showDiff(q,cx);});
+        else button.child(detail.opening?"Preparing diff…":"Select a commit to view its diff in VS Code");
+        card.child(button);
+        if(detail.diffError)card.child(div().text_color(t.blocked).child(detail.diffError));
+        if(many){
+          // Keep all broker warnings and file names. Only listed commits are clickable.
+          const at=log.index+log[0].indexOf(log[1]);
+          const plain=s=>div().line_height("19px").child(wrap(s,true));
+          const warnings=body.slice(0,log.index);
+          if(warnings)card.child(plain(warnings));
+          addEdit();
+          const commits=v_flex().flex_none();
+          if(d.edit)commits.border_t(1).border_color(t.border).pt(6);
+          for(const line of lines){
+            const sha=/^([0-9a-f]{4,40})( |$)/.exec(line)?.[1];
+            if(!sha){commits.child(plain(line));continue;}
+            commits.child(h_flex().flex_none().gap(7).items_start().line_height("19px")
+              .id("diff-"+q.id+"-"+sha).cursor_pointer().hover(e=>e.bg(t.hover))
+              .tooltip("View "+sha+" in VS Code").on_click((e,cx)=>{cx.stop_propagation();this.showDiff(q,cx,sha);})
+              .child(div().flex_none().text_color(t.accent).child(sha))
+              .child(div().flex_1().min_w(0).child(wrap(line.slice(sha.length+1),true))));
+          }
+          return card.child(commits).child(plain(body.slice(at+log[1].length+2)));
+        }
+      }
+    }
+    addEdit();
     if(detail?.failed)return card.child(row().id("retry-"+q.id).cursor_pointer().text_color(t.blocked)
       .on_click((_,cx)=>{this.load(q,cx);cx.notify();}).child("Couldn’t load request · Retry"));
-    return card.child(div().flex_none().line_height("19px").child(detail?.id===q.id?wrap(detail.details,true)||"No details":"Loading…"));
+    return card.child(div().flex_none().line_height("19px").child(detail?.id===q.id?wrap(body,true)||"No details":"Loading…"));
   }
   full(t){
     const list=this.visible(),batch=this.targets(),groups=this.groups();

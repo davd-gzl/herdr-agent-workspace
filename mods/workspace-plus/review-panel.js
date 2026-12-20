@@ -1,7 +1,8 @@
+import {Refresh,reviewFolder} from "./refresh.js";
 import {div} from "gpui-kit";
 import {h_flex,v_flex} from "gpui-base";
 import {checking,run,settings,shared,setShared,terminals} from "herdr";
-import {modelName,sessionDetails,readRound,show,reviewData,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices} from "./dialog.js";
+import {modelName,sessionDetails,readRound,show,openReviewTerminal,reviewData,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices} from "./dialog.js";
 import {openProgress,phase,elapsed} from "./progress.js";
 
 const requestKey = "workspace.reviewPanel";
@@ -24,13 +25,18 @@ function matching(rows,request) {
 export class ReviewPanel {
   constructor(cx,node) {
     this.node=node;
+    this.updates=new Refresh();
     if(checking())return;
     cx.timer.every(1000,cx=>this.refresh(cx));
     this.refresh(cx);
   }
 
   refresh(cx) {
-    if(this.busy || this.node("review-progress")?.hidden)return;
+    if(this.busy)return;
+    if(this.node("review-progress")?.hidden || shared("workspace.detailOpen")?.until>Date.now()){
+      this.updates?.stop();
+      return;
+    }
     const req=shared(requestKey)??{};
     const token=JSON.stringify(req);
     if(token!==this.token) {
@@ -40,9 +46,10 @@ export class ReviewPanel {
       this.options=[];
       cx.notify();
     }
-    if(this.detail && ["report","finished","stopped","failed"].includes(this.detail.status) &&
-        Date.now()-(this.polled??0)<4000)return;
-    this.polled=Date.now();
+    const settled=this.detail && !this.error && !this.detail.active &&
+      ["report","finished","stopped","failed"].includes(this.detail.status);
+    if(this.updates&&!this.updates.due(token,reviewFolder(this.path),settled?30000:1000))return;
+    const previous=this.detail;
     this.busy=true;
     cx.spawn(async cx=>{
       try {
@@ -53,7 +60,10 @@ export class ReviewPanel {
           path=early.next;
           row=path?null:early;
         }else if(!path) {
-          const rows=matching((await readRound("live")).reviews,req);
+          // A unique exact match is already in the sidebar's live index.
+          const live=shared("workspace.activeReviews")??[];
+          const known=req.refs?.length===1&&!req.start?matching(live,req):[];
+          const rows=known.length===1&&known[0].path?known:matching((await readRound("live")).reviews,req);
           // A batch or unqualified command must not silently follow a different chat.
           if((req.start && req.refs?.length!==1) || (rows.length>1 && (req.start || rows[1].active))) {
             options=rows;
@@ -67,6 +77,7 @@ export class ReviewPanel {
           setShared(requestKey,selected);
           this.token=JSON.stringify(selected);
         }
+        if(settled&&JSON.stringify(previous)===JSON.stringify(detail))return;
         this.path=path;
         this.row=row;
         this.detail=detail;
@@ -77,7 +88,7 @@ export class ReviewPanel {
           this.error="Couldn’t refresh the review log. Retrying…";
       } finally {
         this.busy=false;
-        cx.notify();
+        if(!previous||this.detail!==previous||this.error)cx.notify();
       }
     });
   }
@@ -97,8 +108,8 @@ export class ReviewPanel {
     const open=(page,focus)=>show("detail",path,page,focus);
     const reference=ref=>line().px(5).py(2)
       .child(title(ref.split("/").pop(),ref).font_bold())
-      .when(!!path,e=>e.child(label("Open chat",t.accent).id("rp-chat").cursor_pointer().py(3)
-        .hover(s=>s.underline()).on_click(()=>open("Plan",{openChat:true}))));
+      .when(!!path,e=>e.child(label(this.chatPending?"Opening…":"Open Claude Code",t.accent).id("rp-chat").cursor_pointer().py(3)
+        .hover(s=>s.underline()).on_click((_,cx)=>openReviewTerminal(this,path,r||row||{name:ref},cx))));
     const body=v_flex().id("review-scroll-"+(r?this.path:"pending")).flex_1().min_h(0)
       .px(7).py(5).gap(2).overflow_y_scrollbar().mode("hover");
     const root=v_flex().when(!!uiFont,e=>e.font_family(uiFont)).size_full().min_w(0).bg(t.background).text_color(t.foreground).text_size(12)
@@ -109,6 +120,7 @@ export class ReviewPanel {
         .child(div().id("close-review").px(7).py(2).rounded(5).text_size(16).text_color(t.muted)
           .cursor_pointer().hover(s=>s.bg(t.hover)).on_click(()=>run("layout.hide",{id:"review-progress"})).child("×")));
     if(current && this.error)body.child(label(this.error,t.blocked).px(5));
+    if(path&&this.chatError?.path===path)body.child(label(this.chatError.message,t.blocked).px(5));
     const location=(data,active)=>{
       if(active)for(const value of sessionDetails(data))body.child(label(value).px(5));
       if(data.worktree)body.child(label("Worktree · "+data.worktree).px(5).py(2));
@@ -135,8 +147,8 @@ export class ReviewPanel {
     const ref=r.target?r.target.repo+"#"+r.target.number:row?.name??refs[0]??r.project;
     const live=(r.status==="running" || r.active) && !this.error;
     const status=this.error?"Last snapshot":live?phase({active:true,stage:r.documents?r.stage:"Running",phase:r.phase,jobs:r.stages.filter(s=>s.state==="running")}):
-      ({report:"Report saved",finished:"Finished",failed:"Failed",stopped:"Stopped",idle:"Idle"}[r.status]??r.status);
-    const color=live?t.accent:["failed","stopped","Stopped","Needs decision"].includes(r.status)?t.blocked:r.status==="report"?green:t.muted;
+      r.fix?.verdict?"Fix review · "+r.fix.verdict:({report:"Report saved",finished:"Finished",failed:"Failed",stopped:"Stopped",idle:"Idle"}[r.status]??r.status);
+    const color=live?t.accent:r.fix?.verdict==="APPROVE"?green:r.fix?.verdict==="REQUEST CHANGES"||["failed","stopped","Stopped","Needs decision"].includes(r.status)?t.blocked:r.status==="report"?green:t.muted;
     body.child(reference(ref))
       .child(line().px(5).child(div().flex_1().min_w(0).font_semibold().line_height("17px").child((r.title||"").replaceAll("\x60",""))))
       .child(label([status,duration(r.span),

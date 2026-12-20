@@ -204,8 +204,22 @@ export function withChanges(entries) {
 }
 export function changeOverview(files) {
   const parts=files.map(file=>file.path.split(/[\\/]/));
-  const prefix=parts[0]?.slice(0,-1)??[];
-  while(prefix.length&&!parts.every(path=>prefix.every((part,index)=>path[index]===part)))prefix.pop();
+  // Keep the filename visible in a narrow pane. Add only the parent
+  // directories needed to distinguish identical filenames.
+  const byName=new Map();
+  for (const path of parts) {
+    const name=path.at(-1);
+    if(!byName.has(name))byName.set(name,[]);
+    byName.get(name).push(path);
+  }
+  const labels=parts.map(path=>{
+    const name=path.at(-1), others=byName.get(name);
+    if (others.length===1 || path.length===1) return name;
+    let n=2;
+    while (n<path.length && others.some(peer=>peer!==path &&
+      peer.slice(-n).join("/")===path.slice(-n).join("/"))) n++;
+    return name+" · "+path.slice(-n,-1).join("/");
+  });
   const total=field=>files.every(file=>Number.isFinite(file[field]))?files.reduce((sum,file)=>sum+file[field],0):null;
-  return {added:total('added'),removed:total('removed'),labels:parts.map(path=>path.slice(prefix.length).join('/'))};
+  return {added:total('added'),removed:total('removed'),labels};
 }

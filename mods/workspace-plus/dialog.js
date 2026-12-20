@@ -1,6 +1,7 @@
+import {Refresh,reviewFolder,visible} from "./refresh.js";
 import {elapsed,followReview,openProgress} from "./progress.js";
 import {coverageStats,coverageView} from "./coverage.js";
-import {ReviewEditor} from "./editor.js";
+import {ReviewEditor,modelIcon} from "./editor.js";
 import {standalone} from "./start.js";
 import {dayMonth} from "./dates.js";
 import {mic} from "./voice.js";
@@ -31,13 +32,94 @@ export function target(raw) {
 }
 
 export async function readRound(...args) {
-  const r=await exec(home()+"/.local/bin/ws-reviews",args,{cwd:root(),...(args[0]==="coverage"?{timeout:35000}:{})});
+  const r=await exec(home()+"/.local/bin/ws-reviews",args,{cwd:root(),...(["coverage","enqueue"].includes(args[0])?{timeout:35000}:{})});
   if (r.code && args[0]==="source")throw Error(r.stderr?.trim()||"Reviewed file unavailable");
   if (r.code && ["enqueue","config","save-defaults","save-profile","preview","chat"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
   if (r.code && args[0]?.startsWith("early/"))throw Error("Review unavailable. Select the current run in Reviews.");
   if (r.code) throw Error("Waiting for a readable local review log. Check the local Paseo reader if this persists.");
   return JSON.parse(r.stdout);
 }
+
+// A review opens the CLI. Only preparing a post needs the editable chat composer.
+function reviewView(tab,compose){
+  if(!tab||shared("layout")!=="agent-workspace-plus")return;
+  const views=shared("workspace.tabViews")??{};
+  const mode=compose?"chat":"main";
+  if(views[tab]!==mode)setShared("workspace.tabViews",{...views,[tab]:mode});
+}
+
+export function focusReviewPane(target,compose=false){
+  const zoom=panes().find(p=>p.tab===target.tab&&p.zoomed&&p.pane!==target.pane);
+  if(zoom)run("pane.zoom",{pane:zoom.pane});
+  reviewView(target.tab,compose);
+  run("pane.focus",{pane:target.pane});
+  if(compose)setShared("workspace.focusChat",{address:target.terminal,until:Date.now()+2600});
+}
+
+// run() has no return value. Use the tab ID from Herdr, never the active tab
+// or a title match, since focus can change while the launcher is starting.
+async function openTerminalTab(command,args,compose){
+  const reply=await exec(home()+"/.local/bin/herdr-app",["do",command,JSON.stringify(args)]);
+  const result=JSON.parse(reply.stdout);
+  if(reply.code||result.error||!result.tab)throw Error();
+  reviewView(result.tab,compose);
+}
+
+async function resumeReview(info,r,compose){
+  const ref=r.target?.repo?r.target.repo+"#"+r.target.number:r.name||r.project||"Review";
+  const subject=r.title?.replace(/^(?:fix|feat|chore|refactor|test|docs|perf|ci|build|style)(?:\([^)]*\))?!?:\s*/i,"");
+  const name=subject?ref.split("/").pop()+" · "+subject:ref;
+  const folder=info.folder;
+  const space=local()||spaces().find(s=>!s.machine&&s.folder===folder);
+  const argv=[session(),"start","--id-env","HC_TERMINAL_ID","claude","review-chat",info.key,info.id];
+  if(folder!==root())argv.unshift("/usr/bin/env","WS_ROOT="+folder);
+  if(space)await openTerminalTab("tab.new",{space:space.id,folder,name,argv},compose);
+  else await openTerminalTab("space.new",{machine:"",folder,tab:name,argv},compose);
+}
+
+export function openReviewTerminal(owner,path,review,cx,post=null){
+  if(!path||owner.chatPending)return;
+  owner.chatPending=path;
+  owner.chatError=null;
+  cx.notify();
+  cx.spawn(async cx=>{
+    const fail=message=>{owner.chatError={path,message};};
+    const lookup=()=>readRound("chat",path,...terminals()
+      .filter(t=>t.state==="live"&&t.pid&&/^t[a-z0-9]+$/.test(t.address))
+      .map(t=>t.address+":"+t.pid));
+    let draft;
+    try{
+      let info=await lookup();
+      if(info.kind==="external")return fail("Claude Code is open outside Herdr. Close that session there, then retry.");
+      if(!info.id||!["focus","resume"].includes(info.kind))return fail("Couldn’t identify the original Claude Code session.");
+      if(post){
+        const {file,ai,body}=post;
+        const current=path.startsWith("early/")?(await readRound(path)).documents?.[file]:await readRound(path,file);
+        if(current!==body)return fail("Draft changed. Reopen the comment and check it again.");
+        const checked=await lookup();
+        if(info.id!==checked.id||info.key!==checked.key||!["focus","resume"].includes(checked.kind))
+          return fail("Session changed. Check the chat action again.");
+        info=checked;
+        draft={id:info.id,address:info.terminal,key:info.key,file,ai,until:Date.now()+60000};
+      }
+      if(owner.p?.screen==="detail"&&owner.path!==path)return;
+      if(draft)setShared("workspace.preparePost",draft);
+      if(info.kind==="focus"){
+        const target=panes().find(p=>p.terminal===info.terminal);
+        if(target)focusReviewPane(target,!!post);
+        else await openTerminalTab("terminal.keep",{terminal:info.terminal,place:"tab"},!!post);
+      }else await resumeReview(info,review,!!post);
+      if(owner.p?.screen==="detail"){
+        closeOverlay(owner.p.overlay);
+        if(owner.p.historyOverlay!=null)closeOverlay(owner.p.historyOverlay);
+      }
+    }catch{
+      if(draft&&shared("workspace.preparePost")?.until===draft.until)setShared("workspace.preparePost",null);
+      fail("Couldn’t open Claude Code. Retry when the review session is available.");
+    }finally{owner.chatPending=null;cx.notify();}
+  });
+}
+
 
 function locationLink(widget,view,id,file,n){
   if(!file||file==="—")return widget;
@@ -135,11 +217,15 @@ const line=()=>h_flex().gap(8).items_center().flex_none();
 const fill=()=>div().min_w(0).flex_1();
 const heading=s=>text(s,14).font_bold().pt(5).pb(2);
 const isKnown=value=>value!=null && String(value).trim()!=="" && !/^(?:unknown|unavailable|—|-)$/i.test(String(value).trim());
-function settingsRow(settings){
-  return line().gap(15).flex_wrap().children(settings.filter(({value})=>isKnown(value)).map(({key,value})=>{
+function settingsRow(entries){
+  return line().gap(15).flex_wrap().children(entries.filter(({value})=>isKnown(value)).map(({key,value})=>{
     const name=typeof value==="boolean"?value?"Yes":"No":/^local-[a-f0-9]{10,}$/i.test(value)?"Custom":
       key==="second"?modelName(value):value;
-    return line().gap(5).child(muted(key[0].toUpperCase()+key.slice(1))).child(text(name,12.5).font_semibold().tooltip(String(value)));
+    const t=theme();
+    const ink=key==="preset"?t.accent:key==="scope"?(settings().dark?"#c6afff":"#7047af"):
+      key==="profile"?green():t.foreground;
+    return line().gap(5).child(muted(key[0].toUpperCase()+key.slice(1)))
+      .child(text(name,12.5).font_bold().text_color(ink).tooltip(String(value)));
   }));
 }
 const scroll=id=>v_flex().id(id).flex_1().min_h(0).gap(6).overflow_y_scrollbar().mode("hover");
@@ -272,7 +358,10 @@ function outcomes(r,view){
   for(const state of states){
     const items=state==="All"?r.findings:r.findings.filter(f=>f.state===state);
     const bands=new Map();
-    for(const {band} of items)if(band)bands.set(band,(bands.get(band)??0)+1);
+    for(const item of items){
+      const band=item.band?.trim()||"Unrated";
+      bands.set(band,(bands.get(band)??0)+1);
+    }
     const ink=state==="CONFIRMED"?green():state==="REFUTED"?t.muted:t.accent;
     const label=state[0]+state.slice(1).toLowerCase();
     const tip=[...bands].map(([band,n])=>band+" × "+n).join(" · ");
@@ -310,10 +399,28 @@ function prSummary(markdown,r){
   const summary=openingParagraph(markdown,/^##[ \t]+(?:TL;?DR|What changes|Summary)[ \t]*\n/im);
   return summary===r.title?"":summary;
 }
+// The recorded verdict is local to this revision. A finished runner alone
+// says nothing about approval, publication or the outcome of external checks.
+function fixChecks(r,left,view){
+  const t=theme(), fix=r.fix;
+  if(fix.reason)left.child(paragraph(fix.reason).font_semibold());
+  if(fix.checks){
+    left.child(heading("Local checks"));
+    for(const note of fix.checks.split(/(?<=\.)\s+(?=[^\n.]{1,60}\b(?:was not run|did not run|skipped)\b)/i)){
+      const skipped=/\b(was not run|did not run|skipped)\b/i.test(note);
+      left.child(paragraph(note.replace(/^the /,"The ").replaceAll("`",""))
+        .when(skipped,e=>e.font_semibold().text_color(t.blocked)));
+    }
+  }
+  if(r.files.includes("claims.md"))left.child(selectable("fix-record",(_,cx)=>{
+    view.select("Artifacts",cx);view.readFile("claims.md",cx,r);
+  }).px(0).py(2).child(text("Full round record ›").text_color(t.accent)));
+}
 function overview(r,content,view){
   const t=theme();
   const saved=view.preview;
-  const draft=saved && draftParts(saved.body);
+  const draft=saved && draftParts(saved.body,true);
+  const posted=!!draft&&/^Posted: https?:\/\//m.test(saved.body.split("\n\n",1)[0]);
   const left=v_flex().min_w(0).gap(3),right=v_flex().min_w(0).gap(4);
   const summary=r.prSummary;
   if(summary&&!draft?.verdict.includes(summary)){
@@ -323,11 +430,12 @@ function overview(r,content,view){
   }
   if(draft){
     const decision=/^\*\*([^*]+)\*\*\s*/.exec(draft.verdict);
-    const color=decision?.[1]==="REQUEST CHANGES"?t.blocked:t.accent;
+    const color=decision?.[1]==="REQUEST CHANGES"?t.blocked:decision?.[1]==="APPROVE"?green():t.accent;
     content.child(line().bg(t.raised).border_l(3).border_color(color).px(9).py(6)
-      .child(text(decision?"Draft · "+decision[1]:"Draft",13).font_bold().text_color(color))
+      .child(text((posted?"Posted":"Draft")+(decision?" · "+decision[1]:""),13).font_bold().text_color(color))
       .child(fill().child(prose("summary-verdict",draft.verdict.slice(decision?.[0].length??0),t,view))));
   }
+  if(r.fix&&!draft)fixChecks(r,left,view);
   const active=r.stages.filter(s=>s.state==="running");
   if(active.length && !view.error){
     left.child(heading("In progress"));
@@ -349,6 +457,18 @@ function overview(r,content,view){
       }).items_start().child(text(action+" #"+f.index,13).font_bold().text_color(action==="Verify"?t.accent:t.blocked))
         .child(fill().child(paragraph(f.title))).child(muted("›")));
     }
+    if(r.fix&&!needs.length){
+      for(const f of orderedFindings(r.findings).slice(0,4)){
+        const reason=f.judges?.find(j=>j.state===f.state&&j.details)?.details;
+        const first=typeof reason==="string"?reason.split(/(?<=[.!?])\s+(?=[A-Z])/)[0]:"";
+        left.child(dataRow("result-"+f.index,(_,cx)=>{view.select("Findings",cx);view.item=f.index;})
+          .items_start().border_t(1).border_color(t.border)
+          .child(muted("#"+f.index)).child(v_flex().min_w(0).flex_1().gap(2)
+            .child(paragraph(f.title).font_semibold())
+            .when(!!first&&first!==f.title&&first.length<=400,e=>e.child(paragraph(first).text_size(12.5))))
+          .child(muted("›")));
+      }
+    }
     if(needs.length>4)left.child(selectable("rest",(_,cx)=>view.select("Findings",cx))
       .child(text("See all findings ›").text_color(t.accent)));
   }
@@ -359,14 +479,27 @@ function overview(r,content,view){
     right.child(heading("Coverage")).child(dataRow("coverage",(_,cx)=>view.select("Bounds",cx)).px(0).py(0)
       .child(fill().child(paragraph(open||"No open checks recorded").font_semibold()))
       .child(text("Inspect ›").text_color(t.accent)));
-    if(changed.length)right.child(paragraph((changed.length-missing)+" of "+changed.length+" changed functions have a bound").text_color(t.muted).text_size(12));
+    if(r.fix){
+      const counts=new Map();
+      for(const {state} of r.coverage.items)counts.set(state,(counts.get(state)||0)+1);
+      if(counts.size)right.child(paragraph([...counts].map(([label,n])=>n+" "+label.toLowerCase()).join(" · ")).text_color(t.muted));
+      const files=r.coverage.files.filter(f=>f.added||f.removed);
+      if(files.length){
+        right.child(heading("Changed files"));
+        for(const f of files.slice(0,6))right.child(dataRow("change-"+f.path,(_,cx)=>{
+          view.select("Bounds",cx);view.coverageFilter="All";view.coverageFile=f.path;
+        }).px(0).py(1).child(cell(f.path.split("/").pop(),null,false,f.path))
+          .when(!!f.added,e=>e.child(text("+"+f.added).text_color(green())))
+          .when(!!f.removed,e=>e.child(text("−"+f.removed).text_color(t.blocked))));
+      }
+    }else if(changed.length)right.child(paragraph((changed.length-missing)+" of "+changed.length+" changed functions have a bound").text_color(t.muted).text_size(12));
   }else if(r.bounds?.length){
     const gaps=r.bounds.filter(b=>!hasEvidence(b));
     const files=[...new Set(gaps.map(b=>b.file?.split("/").pop()).filter(Boolean))];
     right.child(heading("Coverage"));
     right.child(dataRow("coverage",(_,cx)=>{view.select("Bounds",cx);view.onlyGaps=!!gaps.length;}).px(0).py(0)
       .child(fill().child(paragraph(gaps.length?
-        gaps.length+" of "+r.bounds.length+" bounds lack evidence":r.bounds.length+" bounds with evidence").font_semibold()))
+        gaps.length+(gaps.length===1?" bound needs evidence":" bounds need evidence")+" · "+r.bounds.length+" total":r.bounds.length+(r.bounds.length===1?" bound with evidence":" bounds with evidence")).font_semibold()))
       .child(text("Inspect ›").text_color(t.accent)));
     if(files.length)right.child(muted(files.slice(0,3).join(" · ")+(files.length>3?" +"+(files.length-3):"")).truncate().tooltip(files.join("\n")));
   }
@@ -386,7 +519,7 @@ function overview(r,content,view){
   else content.child(left.flex_none()).child(right.flex_none());
   const files=drafts(r);
   if(files.length){
-    content.child(separator()).child(line().child(heading("Review draft")).child(fill())
+    content.child(separator()).child(line().child(heading(posted?"Review comment":"Review draft")).child(fill())
       .when(!!saved,e=>e.child(button("open-draft","Original & actions",(_,cx)=>{
         view.select("Artifacts",cx);view.readFile(saved.file,cx,r);
       }))));
@@ -399,7 +532,7 @@ function overview(r,content,view){
       view.select("Artifacts",cx);view.readFile(file,cx,r);
     }).child(text(file).text_color(t.accent)));
   }
-  if(!r.findings.length && !files.length && !active.length){
+  if(!r.fix?.verdict && !r.findings.length && !files.length && !active.length){
     if(!r.failure)content.child(paragraph(r.detail||"No verdicts recorded."));
     if(r.files.includes("report.md"))content.child(selectable("open-report",(_,cx)=>{
       view.select("Artifacts",cx);view.readFile("report.md",cx,r);
@@ -554,19 +687,25 @@ const tokenColumns=[
   ["input_tokens","In",74],["cache_read_input_tokens","Cache read",80],
   ["cache_creation_input_tokens","Cache write",86],["output_tokens","Out",53]
 ];
+const exactTokens=n=>String(n).replace(/\B(?=(\d{3})+(?!\d))/g,",");
 function tokenTip(label,count){
-  return label+" · "+(Number.isFinite(count)?count.toLocaleString("en-US")+" tokens":"Unrecorded");
+  return label+" · "+(Number.isFinite(count)?exactTokens(count)+" tokens":"Unrecorded");
 }
 const separator=()=>div().h(1).w_full().flex_none().mt(2).mb(2).bg(theme().border);
-function overviewHeader(r,content){
+function tokenTotals(stages){
   // A reused result can contain the original call's metrics. Don't charge it twice.
-  const jobs=r.stages.filter(s=>s.state!=="cached");
+  const jobs=stages.filter(s=>s.state!=="cached");
   const totals=tokenColumns.map(([key,label])=>{
     const measured=jobs.filter(s=>Number.isFinite(s[key]));
     const count=measured.length?measured.reduce((sum,s)=>sum+s[key],0):null;
     return {label,count,n:measured.length};
   });
-  const reported=totals.some(x=>x.n);
+  const reported=totals.filter(x=>x.n);
+  return {jobs,totals,reported:reported.length>0,total:reported.reduce((sum,x)=>sum+x.count,0),
+    partial:totals.some(x=>x.n<jobs.length)};
+}
+function overviewHeader(r,content){
+  const {jobs,totals,reported}=tokenTotals(r.stages);
   const settings=r.config.settings.filter(({value})=>isKnown(value));
   if(!settings.length&&!reported)return;
   const row=line().w_full().py(3).flex_wrap().justify_between();
@@ -603,6 +742,7 @@ export function stageGroups(r) {
 }
 
 export function taskName(s,r){
+  if(s.topicTitle)return s.topicTitle;
   if(stageTitle(s.kind)==="Find"){
     const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label?.split("@")[0]);
     if(finder?.bundle)return [finder.bundle,s.files?.length?s.files.length+(s.files.length===1?" file":" files"):""].filter(Boolean).join(" · ");
@@ -818,10 +958,17 @@ function draftFile(name){
 }
 
 // Keep the source untouched for posting. Only fold known review headers.
-function draftParts(value){
-  const match=/^# Review: [^\n]+\n(?:Status: [^\n]+\n)?Event: [^\n]+\nVerdict: ([^\n]+)\nModel: [^\n]+\nCommit: [^\n]+\n/.exec(value);
+function draftParts(value,summary=false){
+  value=value.replaceAll("\r\n","\n");
+  const match=/^# Review: [^\n]+\n(?:(?:Posted|Status): [^\n]+\n)*Event: [^\n]+\nVerdict: ([^\n]+)\nModel: [^\n]+\nCommit: [^\n]+\n/.exec(value);
   if(!match)return null;
-  const body=value.slice(match[0].length).trimStart().replace(/^## Body\s*\n/,"")
+  let rest=value.slice(match[0].length).trimStart();
+  if(summary){
+    const bodyHeader=/^## Body[ \t]*\n/m.exec(rest);
+    rest=bodyHeader?rest.slice(bodyHeader.index+bodyHeader[0].length).split(/^## (?:SKIP |\S+:\d+ \[gh\])/m,1)[0].trim():
+      rest.replace(/^(?:(?:Overview|Open the code|Round): [^\n]*(?:\n|$)\s*)+/,"");
+  }
+  const body=rest.replace(/^## Body\s*\n/,"")
     .replace(/^Overview: (.+)\n/,"$1\n\n")
     .replace(/^(\[[^\n]+\n\n)?Open the code: (.+)\n/,"$1$2\n\n");
   return {verdict:match[1].replace(/^(REQUEST CHANGES|COMMENT|APPROVE)\b[,.: ]*/,"**$1** "),body};
@@ -982,8 +1129,9 @@ function reviewList(stats,runs,query,days,now=Date.now(),jobs=[]){
     if(days&&job.updated<now-days*86400000)continue;
     const matches=[...rows.values()].filter(r=>r.path===path||r.id?.toLowerCase()===id.toLowerCase()&&r.updated>=job.updated-3000&&!r.worktree);
     const row=matches.find(r=>r.path===path)||matches[0];
+    if(row&&job.state==="failed"&&row.updated>job.updated&&row.path!==path)continue;
     if(row&&(job.state==="finished"||job.state==="running"||row.active&&job.state!=="planning"))continue;
-    const status=({planning:"Planning",starting:"Starting",ready:"Ready to start",decision:"Needs decision",failed:"Failed",running:"Running",finished:"Report saved"})[job.state];
+    const status=job.reason==="own"?"Start fixes":({planning:"Planning",starting:"Starting",ready:"Ready to start",decision:"Needs decision",failed:"Failed",running:"Running",finished:"Report saved"})[job.state];
     const title=job.state==="ready"?["Edit & start",job.plan.scope,job.plan.width,job.plan.cost!=null?"~$"+job.plan.cost:"Unpriced"].join(" · "):
       job.state==="decision"&&job.reason==="design"?job.plan?.why:job.message||row?.title||(job.state==="planning"?"Sizing the change":"");
     if(!row&&!(/^#\d+$/.test(needle)?id.endsWith(needle):normal([id,title,status].join(" ")).includes(needle)))continue;
@@ -1106,12 +1254,21 @@ export class Dialog {
     if (p.screen==="archive"){
       this.historyGroup=this.query.toLowerCase();
       this.days=0;this.loadStats(cx);
-      cx.timer.every(4000,cx=>{if(!this.busy)this.loadStats(cx,true);});
+      cx.timer.every(4000,cx=>{
+        if(visible()&&!this.busy&&(!this.stats||this.hadLive||Date.now()-this.lastStats>=30000))this.loadStats(cx,true);
+      });
     }
     if (p.screen==="detail") {
+      this.updates=new Refresh();
+      // The full view covers the panel. Only it needs to read live details.
+      // Expire the marker even if the app exited without closing the view.
+      this.lease=p.overlay||String(Date.now());
+      const cover=()=>setShared("workspace.detailOpen",{id:this.lease,until:Date.now()+30000});
+      cover();
       this.request(cx,async()=>{
         this.path=p.path??(await readRound())[0]?.path;
         if (!this.path) throw Error("No local review logs yet.");
+        this.updates.due(this.path,reviewFolder(this.path),0);
         const review=await this.loadReview();
         if(this.page!=="Configuration"&&!visibleSections(review).includes(this.page))this.page="Plan";
         if(p.page==="Design comment")this.openStage("Design",review,cx);
@@ -1120,21 +1277,13 @@ export class Dialog {
         if(p.page==="Read")this.item=orderedFindings(review.findings)[0]?.index;
         return review;
       });
-      this.autoChat=p.openChat;
-      const checkChat=cx=>{
-        if(!this.data||this.started||this.chatPending||this.origin)return;
-        this.findChat(cx,this.autoChat);
-      };
-      cx.timer.after(150,checkChat);
-      cx.timer.every(1500,checkChat);
       cx.timer.every(1000,cx=>{
-        if(!this.path || this.file || this.busy)return;
-        if(this.conversation){
-          if(!this.chatPending)this.readChat(cx);
-          return;
-        }
-        if(this.data?.status!=="running" && !this.data?.active && Date.now()-(this.lastPoll??0)<3500)return;
-        this.lastPoll=Date.now();
+        const lease=shared("workspace.detailOpen");
+        if(lease?.id===this.lease&&lease.until-Date.now()<10000&&visible())cover();
+        if(!this.path||this.file||this.busy)return;
+        const live=this.data?.status==="running"||this.data?.active;
+        const interval=live?1000:this.error||this.path.startsWith("early/")?4000:30000;
+        if(!this.updates.due(this.path,reviewFolder(this.path),interval))return;
         this.request(cx,()=>this.loadReview());
       });
     }
@@ -1148,8 +1297,7 @@ export class Dialog {
         const data=await fn();
         if(ticket===this.ticket) {
           this.data=data;this.error=null;
-          if(this.p.screen==="detail"&&!data.documents&&!this.autoChat)this.readCoverage(data,cx);
-          if(this.p.screen==="detail"&&this.autoChat&&!this.origin)this.findChat(cx,true);
+          if(this.p.screen==="detail"&&!data.documents)this.readCoverage(data,cx);
         }
       } catch(e) {
         if(ticket===this.ticket) this.error=e.message;
@@ -1165,7 +1313,22 @@ export class Dialog {
     cx.notify();
     cx.spawn(async cx=>{
       try{
-        await readRound("enqueue",kind,ref,JSON.stringify(options));
+        const route=await readRound("enqueue",kind,ref,JSON.stringify(options));
+        setShared("workspace.reviewChanged",Date.now());
+        if(route.route==="fix"){
+          if(kind!=="review"||!/^([0-9a-f]{40})$/.test(route.head)||options.head&&options.head!==route.head)
+            throw Error("Check the PR revision before starting fixes.");
+          const name="Review · "+ref,folder=root();
+          const space=local()||spaces().find(s=>!s.machine&&s.folder===folder);
+          const argv=[session(),"start","--id-env","HC_TERMINAL_ID","claude","fix",ref,JSON.stringify({...options,head:route.head})];
+          try{
+            if(space)await openTerminalTab("tab.new",{space:space.id,folder,name,argv},false);
+            else await openTerminalTab("space.new",{machine:"",folder,tab:name,argv},false);
+          }catch{throw Error("Couldn’t open Claude Code in Herdr. Retry Start fixes.");}
+          closeOverlay(this.p.overlay);
+          if(this.p.historyOverlay!=null)closeOverlay(this.p.historyOverlay);
+          return;
+        }
         notify({title:ref,body:(kind==="prefill"?"Planning":"Review started")+" · Open Reviews to track it",action:{name:"workspace-plus.archive"}});
         closeOverlay(this.p.overlay);
       }catch(e){this.started=false;this.editor.message="";this.error=e.message;cx.notify();}
@@ -1179,9 +1342,9 @@ export class Dialog {
     const options=this.editor.validated(batch);
     if(!options)return;
     const job=this.p.job;
-    if(job&&(ref!==job.target||job.reason==="design"||mode==="review"&&job.stale||mode==="plan"&&job.state!=="failed"))return;
+    if(job&&(ref!==job.target||job.reason==="design"||mode==="review"&&job.stale||mode==="plan"&&job.state!=="failed"&&!(job.own&&job.state==="ready")))return;
     if(job?.plan?.head&&options.head!==job.plan.head)return;
-    if(mode==="plan"&&job?.state==="failed"&&job.stale){
+    if(mode==="plan"&&(job?.state==="failed"&&job.stale||job?.own&&job.state==="ready")){
       // Retry the new head only through an explicit replan.
       const retry={...options};delete retry.head;
       return this.enqueue("prefill",ref,retry,cx);
@@ -1235,6 +1398,7 @@ export class Dialog {
     return this.editor.render(this,ref,batch,canReview(),{button,line,muted,text,fill,scroll,paragraph,mic});
   }
   loadStats(cx,refresh=false){
+    this.lastStats=Date.now();
     const days=this.days,query=this.query.trim();
     this.request(cx,async()=>{
       const [stats,runs,jobs]=await Promise.all([
@@ -1262,7 +1426,10 @@ export class Dialog {
     return v_flex().flex_1().min_h(0).gap(6)
       .child(line().child(fill().child(this.field())).children([7,30,90,0].map(n=>button("days"+n,n?n+" days":"All time",(_,cx)=>{
         this.days=n;this.loadStats(cx);
-      },this.days===n))))
+      },this.days===n)))
+        .when(Object.keys(shared("workspace.hiddenReviews")??{}).length>0,e=>e.child(button("restore-hidden","Restore hidden",(_,cx)=>{
+          setShared("workspace.hiddenReviews",{});cx.notify();
+        }).tooltip("Show hidden reviews in the sidebar again"))))
       .child(line().gap(15).py(3).flex_wrap()
         .child(muted(data.limited?"Main workspace only":"Main workspace").tooltip("These totals cover logged rounds in the main workspace. The list includes linked worktrees."))
         .child(metric("Rounds",data.rounds)).child(metric("Targets",data.targets))
@@ -1354,7 +1521,7 @@ export class Dialog {
     const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label?.split("@")[0]);
     const files=[...(s.files??[])];
     if(finder){
-      add("Scope",[finder.bundle,...finder.angles]);
+      if(!s.topicTitle)add("Scope",[finder.bundle,...finder.angles]);
       const ids=[...finder.owns,...finder.checks];
       for(const g of r.config.guarantees.filter(g=>ids.includes(g.id)))add(g.id,[g.statement]);
     }
@@ -1439,7 +1606,7 @@ export class Dialog {
     });
   }
   async readPreview(review,file,previous){
-    if(!file||this.autoChat)return null;
+    if(!file)return null;
     const path=this.path;
     if(previous?.path===path&&previous.file===file&&(file==="../overview.md"||previous.updated===review.updated)&&
       (this.page!=="Plan"||Date.now()-previous.readAt<30000))return previous;
@@ -1469,125 +1636,16 @@ export class Dialog {
     if(this.intro)review.prSummary=prSummary(this.intro.body,review);
     return review;
   }
-  launchChat(info){
-    const r=this.data;
-    const ref=r.target?r.target.repo+"#"+r.target.number:r.name||r.project;
-    const subject=r.title?.replace(/^(?:fix|feat|chore|refactor|test|docs|perf|ci|build|style)(?:\([^)]*\))?!?:\s*/i,"");
-    const name=subject?ref.split("/").pop()+" · "+subject:ref;
-    const folder=info.folder;
-    const space=local()||spaces().find(s=>!s.machine&&s.folder===folder);
-    const argv=[session(),"start","--id-env","HC_TERMINAL_ID","claude","review-chat",info.key,info.id];
-    if(folder!==root())argv.unshift("/usr/bin/env","WS_ROOT="+folder);
-    if(space)run("tab.new",{space:space.id,folder,name,argv});
-    else run("space.new",{machine:"",folder,tab:name,argv});
-    this.started=true;
-    closeOverlay(this.p.overlay);
-    if(this.p.historyOverlay!=null)closeOverlay(this.p.historyOverlay);
-  }
-  readChat(cx){
-    this.chatPending=true;
-    cx.spawn(async cx=>{
-      try{
-        const result=await readRound("conversation",this.path,...this.chatTerminals());
-        if(this.conversation){
-          if(!result.id||this.conversation.id!==result.id||this.conversation.key!==result.key)throw Error();
-          this.conversation=result;this.chatError=null;
-          if(this.handoff&&["resume","focus"].includes(result.kind)){
-            this.origin=result;this.chatPending=false;
-            return this.findChat(cx,true);
-          }
-        }
-      }catch{this.chatError="Couldn’t refresh the original conversation.";}
-      this.chatPending=false;cx.notify();
-    });
-  }
-  chatTerminals(){
-    return terminals().filter(t=>t.state==="live"&&t.pid&&/^t[a-z0-9]+$/.test(t.address)).map(t=>t.address+":"+t.pid);
-  }
-  findChat(cx,open=false){
-    if(!this.path||this.chatPending||this.started)return;
-    if(this.path.startsWith("early/")&&!this.data?.roundKey){
-      if(open)this.chatError="Waiting for the review folder to identify this chat.";
-      return;
-    }
-    this.chatPending=true;
-    cx.notify();
-    cx.spawn(async cx=>{
-      try{
-        const info=await readRound("chat",this.path,...this.chatTerminals());
-        const prev=this.origin;
-        this.origin=info;
-        this.chatError=null;
-        if(!open)return;
-        if(prev && (prev.id!==info.id||prev.key!==info.key)){
-          this.post=null;this.chatError="Session changed. Check the chat action again.";return;
-        }
-        if(info.kind==="external"){
-          const conversation=await readRound("conversation",this.path,...this.chatTerminals());
-          if(!info.id||info.id!==conversation.id||info.key!==conversation.key)throw Error();
-          this.conversation=conversation;
-          this.handoff=true;
-          return;
-        }
-        if(!info.id||!["focus","resume"].includes(info.kind)){
-          this.post=null;this.chatError="No unique original conversation found.";return;
-        }
-        if(this.post){
-          const {file,ai,body}=this.post;
-          const current=this.path.startsWith("early/")?(await readRound(this.path)).documents?.[file]:await readRound(this.path,file);
-          this.post=null;
-          if(current!==body){
-            this.handoff=false;this.chatError="Draft changed. Reopen the comment and check it again.";return;
-          }
-          setShared("workspace.preparePost",{id:info.id,address:info.terminal,key:info.key,file,ai,until:Date.now()+60000});
-        }
-        if(info.kind==="focus"){
-          const all=panes(),target=all.find(p=>p.terminal===info.terminal);
-          if(target){
-            const zoom=all.find(p=>p.tab===target.tab&&p.zoomed&&p.pane!==target.pane);
-            if(zoom)run("pane.zoom",{pane:zoom.pane});
-            run("pane.focus",{pane:target.pane});
-            const views=shared("workspace.tabViews");
-            if(views?.[target.tab]==="main")setShared("workspace.tabViews",{...views,[target.tab]:"chat"});
-            setShared("workspace.focusChat",{address:info.terminal,until:Date.now()+2600});
-          }else run("terminal.peek",{terminal:info.terminal});
-          this.started=true;
-          closeOverlay(this.p.overlay);
-          if(this.p.historyOverlay!=null)closeOverlay(this.p.historyOverlay);
-        }else this.launchChat(info);
-      }catch(e){this.origin={kind:"retry"};this.chatError="Could not check the original conversation.";}
-      finally{this.chatPending=false;cx.notify();}
-    });
-  }
   chatButton(){
-    const kind=this.origin?.kind;
-    const label={retry:"Retry chat lookup",focus:"Open chat",resume:"Resume chat",context:"Check chat",external:"Continue in Herdr"}[kind]||"Finding chat…";
-    return button("review-chat",label,(_,cx)=>this.findChat(cx,kind!=="retry"),false,this.chatPending||!kind)
-      .tooltip(kind==="external"?"Resume here when the other app releases this conversation":"Return to the original Claude conversation");
-  }
-  chatView(r,t){
-    const {messages,kind}=this.conversation;
-    const out=scroll("original-chat").gap(10);
-    if(!messages.length)out.child(muted("No recent messages recorded yet."));
-    for(const [role,message] of [...messages].reverse()){
-      const user=role==="user";
-      out.child(v_flex().gap(4).flex_none().p(10).rounded(9).when(user,e=>e.bg(t.raised))
-        .child(text(user?"You":"Claude",12).font_semibold()).child(paragraph(message)));
-    }
-    return v_flex().flex_1().min_h(0).gap(8)
-      .child(line().child(text(r.name||(r.target?r.target.repo+"#"+r.target.number:r.project),14).font_semibold())
-        .child(muted(kind==="external"?"Close this conversation in its other app to continue here.":"Session available")))
-      .child(muted("Recent messages · Newest first"))
-      .child(out);
+    return button("review-chat",this.chatPending?"Opening…":"Open Claude Code",
+      (_,cx)=>openReviewTerminal(this,this.path,this.data,cx),false,!!this.chatPending)
+      .tooltip("Open this review’s Claude Code session in the terminal");
   }
   postButtons(file,body){
     const box=line().gap(5);
     if(!draftFile(file)||!body||body==="File unavailable")return box;
     if(/^Posted:\s*https?:/mi.test(body))return box.child(muted("Already posted"));
-    const prepare=(ai,cx)=>{
-      this.post={file,ai,body};
-      this.findChat(cx,true);
-    };
+    const prepare=(ai,cx)=>openReviewTerminal(this,this.path,this.data,cx,{file,ai,body});
     return box.child(muted("Post comment"))
       .child(button("post-normal","Normal",(_,cx)=>prepare(false,cx),false,this.chatPending))
       .child(button("post-ai","AI",(_,cx)=>prepare(true,cx),false,this.chatPending))
@@ -1689,7 +1747,6 @@ export class Dialog {
   detail() {
     const r=this.data,t=theme();
     if(!r) return muted(this.error?"":"Reading review…");
-    if(this.conversation)return this.chatView(r,t);
     this.wide=this.widePanel&&!this.source;
     const section=this.page==="Configuration"?"Workflow":this.page;
     const panel=v_flex().id("review-details").flex_1().min_h(0).gap(4)
@@ -1704,13 +1761,13 @@ export class Dialog {
       .child(line().flex_wrap().child(text(r.target?r.target.repo+"#"+r.target.number:r.project,14).text_color(t.accent)
           .when(!!r.target,e=>e.id("open-pr").cursor_pointer().hover(s=>s.underline())
             .on_click((_,cx)=>cx.open_url("https://github.com/"+r.target.repo+"/pull/"+r.target.number))))
-        .when(!!r.round,e=>e.child(muted(String(r.round).replace(/^(\d+)(?:-.*)?$/,"Round $1")+" ▾")
+        .when(!!r.round,e=>e.child(muted((r.fix?"Fix · ":"")+String(r.round).replace(/^(\d+)(?:-.*)?$/,"Round $1")+" ▾")
           .id("round-history").cursor_pointer().hover(s=>s.text_color(t.accent)).tooltip("Review history · "+r.round)
           .on_click(()=>show("archive",r.target?r.target.repo+"#"+r.target.number:r.project))))
         .child(fill())
         .when(!!r.recordedUSD,e=>e.child(muted("$"+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":" recorded")).tooltip(r.recordedUSD.priced+" of "+r.recordedUSD.total+" calls reported cost · excludes cached calls")))
-        .child(text(r.status==="Needs decision"&&r.files.includes("design-comment.md")?"Design decision needed":r.status==="report"?"Report saved":r.status,13)
-        .font_bold().text_color(["Needs decision","failed","stopped"].includes(r.status)?t.blocked:
+        .child(text(r.fix?.verdict?"Local verdict · "+r.fix.verdict:r.fix&&r.status==="finished"?"Review complete":r.status==="Needs decision"&&r.files.includes("design-comment.md")?"Design decision needed":r.status==="report"?"Report saved":r.status,13)
+        .font_bold().text_color(r.fix?.verdict==="APPROVE"?green():r.fix?.verdict==="REQUEST CHANGES"||["Needs decision","failed","stopped"].includes(r.status)?t.blocked:
           r.active||r.status==="running"?t.accent:r.status==="report"?green():t.foreground)
         .tooltip(r.detail||r.status))
         .when(Number.isFinite(r.span),e=>e.child(muted(r.span+" min in runner"))))
@@ -1796,15 +1853,20 @@ export class Dialog {
         const row=dataRow("stage-"+i,(_,cx)=>{this.candidate=null;this.selected=this.selected===s.label?null:s.label;cx.notify();});
         const task=judge?judge.scope:taskName(s,r);
         const model=[modelName(s.model),s.effort].filter(Boolean).join(" · ");
+        const logo=s.model&&modelIcon(s.model);
+        const modelLine=label=>line().gap(4).min_w(0).when(!!logo,e=>e.child(logo.size(14).flex_none()))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(label))
+          .tooltip([s.model,s.effort].filter(Boolean).join(" · ")||label);
         const taskBox=v_flex().flex_1().min_w(0);
         const name=line().gap(5).min_w(0)
-          .child(cell(task||"Details",null,false,[task,s.label].filter(Boolean).join(" · ")).font_semibold());
+          .child(s.topicTitle?fill().child(paragraph(task).font_semibold()):
+            cell(task||"Details",null,false,[task,s.label].filter(Boolean).join(" · ")).font_semibold());
         if(s.state!=="done" && !(status==="Running" && judge?.current))
           name.child(text(status,11.5).text_color(ink).font_semibold());
         taskBox.child(name);
         if(!wide){
           const detail=[model,counts && judge?.count && judge.count!=="—"?judge.workload:""].filter(Boolean).join(" · ");
-          if(detail)taskBox.child(muted(detail).truncate().tooltip(detail));
+          if(detail)taskBox.child(modelLine(detail).w_full());
         }
         if(this.compact&&s.state!=="cached"){
           const usage=line().gap(8).flex_wrap();
@@ -1819,7 +1881,7 @@ export class Dialog {
           .when(showStage,e=>e.child(cell(stageTitle(s.kind),62)))
           .child(text(this.selected===s.label?"▾":"▸").text_color(t.accent)).child(taskBox)
           .when(counts&&wide,e=>e.child(cell(judge&&judge.count!=="—"?judge.count.replace(" judged",""):"",53,true,judge?.workload)))
-          .when(models,e=>e.child(cell(model,144,false,[s.model,s.effort].filter(Boolean).join(" · ")).pl(7).text_color(t.muted)))
+          .when(models,e=>e.child(modelLine(model).w(144).pl(7)))
           .when(chart,e=>e.child(s.state==="cached"?cell("",112):r.documents?cell(s.saved?stamp(s.saved):"",112):this.timeline(s,r,t)));
         for(const [field,label,width] of columns){
           const number=s[field];
@@ -1830,7 +1892,26 @@ export class Dialog {
           row.child(cell(value==="—"?"":value,width,true,hint).when(!!value&&!time,e=>e.font_semibold()));
         }
         content.child(row);
+        if(s.topicChecks?.length){
+          const checks=v_flex().flex_none().w_full().gap(3).pl(showStage&&!this.compact?74:9).pr(7).pb(5);
+          for(const check of s.topicChecks)checks.child(h_flex().items_start().w_full().flex_none().gap(8)
+            .child(text(check.number).font_bold().text_color(t.accent).line_height("19px").w(20).text_right())
+            .child(fill().child(paragraph(check.text))));
+          content.child(checks);
+        }else if(s.topicTitle&&s.label.startsWith("find:bound-")){
+          content.child(muted("Individual checks weren’t saved with this round.").pl(9));
+        }
         if(this.selected===s.label)content.child(this.jobDetails(s,r,t));
+      }
+      const {total,totals,reported,partial}=tokenTotals(visible);
+      if(reported){
+        const footer=line().w_full().px(7).py(5).rounded(5).bg(t.raised).flex_wrap()
+          .child(text((this.filter?"Stage":"Total")+" · "+exactTokens(total)+" tokens",13).font_bold())
+          .when(partial,e=>e.child(muted("Partial").tooltip("Some agents did not report all four counts")))
+          .child(fill());
+        for(const {label,count,n} of totals)if(n)
+          footer.child(line().gap(4).child(muted(label)).child(text(tokens(count)).font_semibold()).tooltip(tokenTip(label,count)));
+        content.child(footer.tooltip("Recorded tokens · excludes reused results"));
       }
 
     } else if(this.page==="Findings") {
@@ -1920,7 +2001,7 @@ export class Dialog {
   key(e,cx){
     if(e.modifiers.control||e.modifiers.alt||e.modifiers.platform)return;
     const k=e.key;
-    if(this.p.screen!=="detail"||this.conversation)return;
+    if(this.p.screen!=="detail")return;
     const pages=visibleSections(this.data);
     const section=this.page==="Configuration"?"Workflow":this.page;
     if(k==="escape"&&this.source)closeSource(this);
@@ -1951,19 +2032,17 @@ export class Dialog {
       .when(page==="new",e=>e.key_context("ReviewComposer").on_action("ws_run",(_,cx)=>this.shortcut("review",cx)).on_action("ws_plan",(_,cx)=>this.shortcut("plan",cx)))
       .w_full().min_h(0).when(["detail","archive","new"].includes(page),e=>e.h_full())
       .p(page==="detail"?10:page==="new"?16:13).gap(page==="detail"?4:page==="new"?9:8).bg(t.popover).text_color(t.foreground).text_size(12.5)
-      .child(line().child(page==="detail"&&!this.conversation&&this.data?
+      .child(line().child(page==="detail"&&this.data?
         fill().child(paragraph((this.data.title||this.data.project||"Review").replaceAll("\x60",""))
-          .font_bold().text_size(16).line_height("21px")):
-        text(this.conversation?"Claude Code":this.p.job?"Review settings":titles[page],17).font_semibold()).when(page!=="detail"||!!this.conversation||!this.data,e=>e.child(fill()))
-        .when(!!this.conversation,e=>e.child(muted(this.handoff?"Waiting to resume this chat…":""))
-          .child(button("back","Back to review",(_,cx)=>{this.conversation=null;this.post=null;this.origin=null;this.handoff=false;this.autoChat=false;cx.notify();})))
-        .when(page==="detail"&&!this.conversation&&!!this.data&&(!this.data.documents||!!this.data.roundKey),e=>e.child(this.chatButton()))
-        .when(page==="detail"&&!this.conversation&&!!this.data&&shared("layout")==="agent-workspace-plus",e=>e.child(
+          .font_bold().text_size(16).line_height("21px").when(this.data.titleFrom==="commit",e=>e.tooltip("Reviewed commit · "+this.data.fix?.revision?.slice(0,9)))):
+        text(this.p.job?"Review settings":titles[page],17).font_semibold()).when(page!=="detail"||!this.data,e=>e.child(fill()))
+        .when(page==="detail"&&!!this.data&&(!this.data.documents||!!this.data.roundKey),e=>e.child(this.chatButton()))
+        .when(page==="detail"&&!!this.data&&shared("layout")==="agent-workspace-plus",e=>e.child(
           button("dock-review","Show on right",()=>this.dockReview())))
         .when(page==="new",e=>e.child(this.editor.tabs(button,line)))
         .when(page==="archive",e=>e.child(button("new","New review",()=>show("new"),true)))
         .child(button("close",this.p.historyOverlay!=null?"Back to reviews":"Close",()=>closeOverlay(this.p.overlay))))
-      .when(!!this.chatError,e=>e.child(text(this.chatError).text_color(t.blocked)))
+      .when(!!this.chatError&&this.chatError.path===this.path,e=>e.child(text(this.chatError.message).text_color(t.blocked)))
       .when(!!this.error,e=>e.child(text(this.error).text_color(t.blocked)))
       .when(!canReview()&&page==="new",e=>e.child(muted("Select a local workspace to start a review.")))
       .child(this[page==="new"?"launch":page]());

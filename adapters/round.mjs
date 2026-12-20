@@ -8,16 +8,45 @@ const localReader=new URL("./review-reader/rounds.ts",import.meta.url);
 const {findRounds, summarise, readRoundFile} = await import(fs.existsSync(localReader)?localReader:
   pathToFileURL(path.join(process.cwd(),"tools/paseo-plugin/server/rounds.ts")));
 const [key, file] = process.argv.slice(2);
-const rows = findRounds([root]);
+// Only discovery needs to walk the archive. Match findRounds' directory
+// rules for a known round, including rejecting symlinks and missing logs.
+function singleRound(key) {
+  const parts=key.split("/");
+  const [projects,project,reviews,slug,round]=parts;
+  if(parts.length!==5||projects!=="projects"||reviews!=="reviews"||
+      !/^\d+-[0-9a-f]{6,40}$/.test(round)||
+      parts.some(x=>!x||x==="."||x===".."))return null;
+  let dir=root;
+  try{
+    for(const name of parts){
+      dir=path.join(dir,name);
+      if(!fs.lstatSync(dir).isDirectory())return null;
+    }
+    const log=fs.lstatSync(path.join(dir,"run-local.log"));
+    if(!log.isFile())return null;
+    return {root,project,slug,round,dir,updated:log.mtimeMs};
+  }catch{return null;}
+}
+const rows = !key||["active-logs","stats","history"].includes(key)?findRounds([root]):[];
 const relative = row => path.relative(root, row.dir);
 if (key==="active-logs") {
   // Some runners write only the round log. A running CLI emits a heartbeat
   // every minute. Ignore old open stages if the runner stopped reporting.
   const now=Date.now(), live=[];
   for(const row of rows) {
-    if(now-row.updated>150000)break;
+    const recent=now-row.updated<=150000;
+    const loop=fs.existsSync(path.join(row.dir,"loop"));
+    if(!recent&&!loop)continue;
     try {
       const r=summarise(row,now);
+      // The own-PR workflow has no review-start scratch lock. Keep the
+      // saved round reachable after its final heartbeat.
+      if(loop&&r.target&&r.status!=="running"){
+        live.push({path:relative(row),name:r.target.repo+"#"+r.target.number,title:r.title,
+          stage:r.status==="finished"?"Finished":r.status,active:false,time:row.updated/1000});
+        continue;
+      }
+      if(!recent)continue;
       if(r.status!=="running" || r.files.includes("report.md"))continue;
       const name=r.target?r.target.repo+"#"+r.target.number:row.project+"/"+row.slug;
       const jobs=r.stages.filter(s=>s.state==="running");
@@ -60,7 +89,7 @@ if (key==="active-logs") {
 } else if (!key||key==="history") {
   console.log(JSON.stringify(rows.map(r=>({path:relative(r),project:r.project,slug:r.slug,round:r.round}))));
 } else {
-  const row = rows.find(r=>relative(r)===key);
+  const row = singleRound(key);
   if (!row) throw Error("This round has no local runner log yet");
   if (file) console.log(JSON.stringify(readRoundFile([root],row.dir,file)));
   else {

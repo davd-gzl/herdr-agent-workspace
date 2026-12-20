@@ -20,8 +20,8 @@ function available(node) {
 }
 
 function empty() {
-  return shared("layout") === "agent-workspace-plus" && available(layout()) &&
-    !spaces().some(s => s.active && (s.machine || s.tabs.some(t => t.active)));
+  return !spaces().some(s => s.active && (s.machine || s.tabs.some(t => t.active))) &&
+    shared("layout") === "agent-workspace-plus" && available(layout());
 }
 
 export class Start {

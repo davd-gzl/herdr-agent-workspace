@@ -53,7 +53,7 @@ export function coverageView(data,view,ui){
     },active).h(27).tooltip(filter==="Unmapped"?"Changed functions with no linked bound":filter==="All"?"All recorded properties":"Open or disputed properties"));
   }
   const mapped=stats.changed.length-stats.missing;
-  const metric=stats.changed.length?mapped+" of "+stats.changed.length+" changed functions have a bound":
+  const metric=stats.changed.length?mapped+" of "+stats.changed.length+" changed functions linked to a rule":
     countLabel(stats.code.length,"code file");
   const testInfo=stats.tests?"Tests reached "+stats.hits+"/"+stats.tests+" measured lines":"Test coverage unmeasured";
   box.child(top.child(fill()).child(muted(metric).tooltip("Counted only where function ranges are available"))
@@ -140,7 +140,13 @@ export function coverageView(data,view,ui){
           if(view.coverageFold.has(key+"-more"))view.coverageFold.delete(key+"-more");else view.coverageFold.add(key+"-more");
           cx.notify();
         }));
-      if(item.refs.length||item.who)pane.child(more);
+      for(const index of item.related??[]){
+        const f=view.data?.findings?.find(x=>x.index===index);
+        if(f)more.child(text(["Finding #"+index,f.band,f.state].filter(Boolean).join(" · "),12)
+          .id(key+"-finding-"+index).font_semibold().text_color(t.accent).cursor_pointer().tooltip(f.title||"Read the finding")
+          .on_click((_,cx)=>{view.select("Findings",cx);view.item=index;}));
+      }
+      if(item.refs.length||item.who||item.related?.length)pane.child(more);
       if(!item.refs.length&&item.source)field("Source",item.source,key+"-src");
       if(item.files?.length)field("Scope",item.files.join(", "),key+"-scope");
       field("Evidence",item.evidence,key+"-e");

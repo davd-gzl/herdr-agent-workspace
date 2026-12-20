@@ -256,6 +256,11 @@ export function parseAsyncQuestions(name, input) {
   return null;
 }
 
+function claudeLabel(id) {
+  const match = /^claude-(opus|sonnet|haiku|fable)-(\d+)-(\d+)(?:-\d{8})?$/i.exec(id);
+  return match ? `${match[1][0].toUpperCase()}${match[1].slice(1)} ${match[2]}.${match[3]}` : id;
+}
+
 export class Transcript {
   constructor(kind) {
     this.kind = kind;
@@ -274,6 +279,7 @@ export class Transcript {
     this.queue = [];
     // What the log says the session runs on (Claude doesn't log its effort).
     this.model = null;
+    this.fallback = null;
     this.effort = null;
     // Tokens the session used, per model, from its replies (each counted once).
     this.tokens = {};
@@ -452,7 +458,10 @@ export class Transcript {
     const win = { k: 1e3, m: 1e6 };
     const max = /([\d.]+)([km]?)$/.exec(tokens?.[2] ?? "");
     const size = (v) => { const m = /([\d.]+)([km]?)$/.exec(v ?? ""); return m ? parseFloat(m[1]) * (win[m[2]] ?? 1) : null; };
-    if (max) this.context = { used: size(tokens[1]) ?? this.context?.used ?? 0, window: size(tokens[2]) };
+    if (max) {
+      this.contextModel = this.model;
+      this.context = { used: size(tokens[1]) ?? this.context?.used ?? 0, window: size(tokens[2]) };
+    }
     const card = { kind: "card", card: "context", model: /\*\*Model:\*\*\s*(\S+)/.exec(md)?.[1] ?? null,
       used: tokens?.[1], max: tokens?.[2], pct: tokens ? Number(tokens[3]) : null, cats };
     const prev = this.last();
@@ -657,6 +666,16 @@ export class Transcript {
 
   claude(d) {
     if (d.isSidechain) return;
+    if (d.type === "system" && d.subtype === "model_refusal_fallback" && typeof d.fallbackModel === "string" && d.fallbackModel) {
+      const from = claudeLabel(d.originalModel || this.model || "Claude");
+      const label = claudeLabel(d.fallbackModel);
+      const category = d.apiRefusalCategory === "cyber" ? "cybersecurity " : "";
+      this.model = d.fallbackModel;
+      this.fallback = this.push({ kind:"notice", event:"model_fallback", timestamp:d.timestamp,
+        model:this.model, label, text:`${from} → ${label}`,
+        reason:`Claude switched models after a ${category}safeguard stopped the reply.` });
+      return;
+    }
     if (d.type === "system" && d.subtype === "turn_duration") {
       if (this.turnState) { this.turnState.stage = "completed"; this.turnState.turnStarted = false; }
       return this.completed(d.durationMs, d.timestamp, d.uuid);
@@ -720,13 +739,18 @@ export class Transcript {
         this.agentError({ message: toText(d.message?.content), code: d.error }, d.timestamp, this.turnId ?? d.uuid);
         return;
       }
-      if (d.message?.model && !d.message.model.startsWith("<")) this.model = d.message.model;
+      if (d.message?.model && !d.message.model.startsWith("<")) {
+        this.model = d.message.model;
+        if (this.fallback && this.model !== this.fallback.model) this.fallback = null;
+      }
       const u = d.message?.usage, id = d.message?.id;
       // How full the context is: what the latest reply was sent and wrote.
       if (u && !d.message.model?.startsWith("<")) {
         if (this.base == null) this.base = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
-        const defaultWindow = /\[1m\]|-1m\b/i.test(d.message.model ?? this.model ?? "") ? 1000000 : 200000;
-        this.context = { used: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0), window: this.context?.window ?? defaultWindow };
+        const used = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0);
+        // A /context result only describes the model that produced it.
+        const limit = this.contextModel === this.model ? this.context?.window : null;
+        this.context = { used, window: limit >= used && limit > 0 ? limit : null };
       }
       if (u && id && !d.message.model?.startsWith("<")) {
         const m = (this.tokens[d.message.model] ??= { input: 0, output: 0 });

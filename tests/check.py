@@ -71,6 +71,7 @@ def check_layout():
     subprocess.run(["node", root / "tests/chat.mjs"], check=True)
     subprocess.run(["node", root / "tests/start.mjs"], check=True)
     subprocess.run(["node", root / "tests/progress.mjs"], check=True)
+    subprocess.run(["node", root / "tests/refresh.mjs"], check=True)
 
 
 def check_missing_broker():
@@ -180,7 +181,8 @@ esac
                 if len(rows)==1 and rows[0]["state"]==state:return rows[0]
                 time.sleep(.03)
             raise AssertionError(rows)
-        with patch.object(api,"supports_prefill",return_value=True),patch.object(api,"prepare",return_value=([],view)) as prepare:
+        with patch.object(api,"supports_prefill",return_value=True), patch.object(api,"pull_info",return_value=(False,fixture["head"])) as info, \
+                patch.object(api,"prepare",return_value=([],view)) as prepare:
             api.enqueue(workspace,"prefill",target,'{"estimate":"10"}')
             wait_for("planning")
             for mode,ref in [("review",target),("review",target+" --past-ceiling"),("post",target)]:
@@ -201,6 +203,153 @@ esac
             path=next(api.location(workspace,"state").glob("jobs/*/job.json"))
             api.write(path,{**job,"state":"planning"})
             assert api.jobs(workspace)[0]["state"]=="failed"
+            # Historical own-PR failures have settings but no Claude session.
+            old={**job,"state":"failed","message":api.OWN_REFUSAL}
+            api.write(path,old)
+            failed=api.jobs(workspace)[0]
+            assert failed["reason"]=="own" and failed["own"] and "No chat" in failed["message"]
+            assert json.loads(path.read_text())==old
+            info.return_value=True,fixture["head"]
+            with patch.object(api.os,"fork",side_effect=AssertionError("must open a terminal instead")):
+                assert api.enqueue(workspace,"review",target,"{}")=={"route":"fix","head":fixture["head"]}
+                try:api.enqueue(workspace,"review",target,json.dumps({"head":"b"*40}))
+                except ValueError as e:assert "changed" in str(e)
+                else:raise AssertionError("accepted a stale plan")
+            api.enqueue(workspace,"prefill",target,"{}")
+            assert prepare.call_args.kwargs["own_plan"]
+            assert wait_for("ready")["own"]
+            assert (workspace/"flags").read_text().splitlines()==["--ceiling","50","prefill",target]
+
+        # A projection for the author's own PR cannot fall through to review workers.
+        script="""AUTHOR=dev
+PREFILL=$1
+gh(){ echo dev; }
+[ "$AUTHOR" != "$(gh api user --jq .login)" ] || { echo "review-start: the user's own pull request takes the loop of skills/review/own-pr.md" >&2; exit 2; }
+if true; then
+  echo ${PLAN:+--plan-only} --scope "$SCOPE" --preset "$PRESET" --own-pr no
+  printf ':: prefill %s' plan
+  [ -z "$PLAN" ] || exit 0
+fi
+echo workers
+"""
+        plan=api.own_projection(script)
+        assert "workers" not in plan
+        for arg,rc in (("1",0),("",2)):
+            run=subprocess.run(["bash","-s","--",arg],input=plan,text=True,capture_output=True)
+            assert run.returncode==rc and ("--plan-only" in run.stdout)==(rc==0)
+            if not rc:assert "--own-pr yes" in run.stdout
+        try:api.own_projection(script.replace("exit 0","exit 1"))
+        except ValueError:pass
+        else:raise AssertionError("unrecognized runner accepted")
+
+
+def check_own_session():
+    from unittest.mock import patch
+    import session as client
+    import fix_mode
+    import review_options as api
+    target="example/sample#7"
+    prefs={"head":"a"*40,"estimate":"12","profile":"custom"}
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{"XDG_STATE_HOME":tmp}):
+        workspace=Path(tmp)/"project"
+        fix={"target":target,"rounds":workspace/"rounds","head":workspace/"head","base":workspace/"base"}
+        pr={"head":{"sha":prefs["head"]}}
+        with patch.object(client,"root",workspace),patch.object(client,"launch",return_value=0) as launch_cli, \
+                patch.object(client,"prepare",return_value=(["--profile","custom"],None)) as prepare, \
+                patch.object(fix_mode,"pull",return_value=pr),patch.object(fix_mode,"own",return_value=False) as own, \
+                patch.object(fix_mode,"prepare",return_value=fix) as tree,patch.object(fix_mode,"git",return_value=prefs["head"]), \
+                patch.object(fix_mode,"pending"),patch.object(fix_mode,"finish_rounds"),patch.object(client,"on_hangup"), \
+                patch.object(client.signal,"signal"):
+            def start(head):
+                return client.start("t1","claude","fix",target,json.dumps({**prefs,"head":head}))
+            for is_own,head in ((False,prefs["head"]),(True,"b"*40)):
+                own.return_value=is_own
+                try:start(head)
+                except SystemExit:pass
+                else:raise AssertionError("ownership and revision must match")
+            tree.assert_not_called()
+            launch_cli.assert_not_called()
+            path=api.location(workspace,"state")/"jobs"/api.digest(target)/"job.json"
+            api.write(path,{"target":target,"state":"failed","message":api.OWN_REFUSAL})
+            assert start(prefs["head"])==0 and not api.jobs(workspace)
+            prepare.assert_called_once_with(workspace,prefs,batch=False,launch=True)
+            assert launch_cli.call_args.kwargs["fix"]==fix
+            args=launch_cli.call_args.args[2]
+            assert "--session-id" in args and args[-1]=="/ws:review --profile custom "+target
+            assert "USD 12" in args[2] and "--own-pr yes --loop" in args[2]
+
+
+def check_push_diff():
+    from unittest.mock import patch
+    import session
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{"XDG_RUNTIME_DIR":tmp}):
+        project=Path(tmp).resolve()
+        def git(*args):
+            return subprocess.check_output(["git","-C",str(project),"-c","core.hooksPath=/dev/null",
+                "-c","user.name=Test","-c","user.email=test@example.invalid","-c","commit.gpgsign=false",*args],text=True).strip()
+        git("init","--quiet")
+        git("remote","add","origin","https://github.com/example/repo.git")
+        file=project/"value.txt"
+        file.write_text("one\n")
+        git("add","value.txt")
+        git("commit","--quiet","-m","First")
+        file.write_text("two\n")
+        git("commit","-qam","Second")
+        line=git("log","--oneline","-1","--no-decorate")
+        file.write_text("not submitted\n")
+        git("commit","-qam","Third")
+        item=dict(id="q",title="Push to example/repo (private), branch demo",
+                  details=f"Commits:\n{line}\n\nFiles (1):\nvalue.txt")
+        with patch.object(session,"root",project),patch.object(session,"api",return_value=item) as read:
+            result=session.push_diff("q")
+            diff=Path(result["path"]).read_text()
+            assert "+two" in diff and "-one" in diff and "not submitted" not in diff
+            assert all(call.args==("details","q") for call in read.call_args_list)
+            item["title"]+=" then update team/widget#12 (private)"
+            item["details"]+="\n\nPR edit after push\n== pr-body.md\nTarget: https://github.com/team/widget/pull/12\n"
+            sha=line.split()[0]
+            first=git("log","--oneline","-1","--no-decorate","HEAD~2")
+            item["details"]=item["details"].replace(line,line+"\n"+first)
+            assert Path(result["path"]).stat().st_mode&0o777==0o400
+            only=session.push_diff("q",sha)
+            assert Path(only["path"]).read_text().partition("\n")[2]==diff.partition("\n")[2]
+            both=Path(session.push_diff("q")["path"]).read_text()
+            assert "+one" in both and "+two" in both and "not submitted" not in both
+            for unrelated in [git("rev-parse","--short","HEAD"),sha[:4],"--all"]:
+                try:session.push_diff("q",unrelated)
+                except ValueError:pass
+                else:raise AssertionError("Unlisted commit accepted")
+            assert all(call.args==("details","q") for call in read.call_args_list)
+            item["details"]=item["details"].replace("Second","Wrong subject")
+            try:session.push_diff("q")
+            except ValueError:pass
+            else:raise AssertionError("Wrong commit accepted")
+
+            # A stale fork gains a side branch through a merge. The short comparison
+            # includes only what differs from that merged parent, including earlier edits.
+            original=git("branch","--show-current")
+            git("checkout","-qb","side","HEAD~1")
+            (project/"other").write_text("from side\n")
+            git("add","other")
+            git("commit","-qm","Side work")
+            base=git("rev-parse","HEAD")
+            git("update-ref","refs/remotes/origin/develop",base)
+            git("checkout","-q",original)
+            git("merge","--quiet","--no-ff","-m","Merge side","side")
+            file.write_text("final\n")
+            git("commit","-qam","Local work")
+            tip=git("rev-parse","HEAD")
+            log=git("log","--oneline","--no-decorate","side^..HEAD")
+            item["details"]=f"Commits:\n{log}\n\nFiles (2):\nother\nvalue.txt"
+            info=session.push_diff("q",summary=True)
+            assert info==dict(base=base,tip=tip,direct=2,merges=1,imported=1,
+                              branch="develop",files=1,added=1,removed=1),info
+            delta=Path(session.push_diff("q",f"base-{base}-{tip}")["path"]).read_text()
+            assert "+final" in delta and "-two" in delta and "from side" not in delta
+            try:session.push_diff("q",f"base-{tip}-{base}")
+            except ValueError:pass
+            else:raise AssertionError("Mismatched endpoints accepted")
+            assert all(call.args==("details","q") for call in read.call_args_list)
 
 
 def check_reviews():
@@ -307,12 +456,16 @@ marker = Path(sys.argv[3])
 try:
     launch.on_hangup()
     chat = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    print("ready", flush=True)
-    launch.wait_chat(chat, chat.wait)
+    # Do not send SIGHUP until wait_chat can attach the child to Hangup.
+    def wait_until_closed():
+        print("ready", flush=True)
+        return chat.wait()
+    launch.wait_chat(chat, wait_until_closed)
 except launch.Hangup as e:
     launch.outlive(e.chat, marker.with_suffix(".log"), grace=1)
     print("exit step")
-    marker.write_text(f"chat alive: {launch.alive(e.chat.pid)}")
+    marker.with_suffix(".tmp").write_text(f"chat alive: {launch.alive(e.chat.pid)}")
+    marker.with_suffix(".tmp").replace(marker)
 '''
     with tempfile.TemporaryDirectory() as tmp:
         marker = Path(tmp)/"marker"
@@ -434,6 +587,8 @@ if __name__ == "__main__":
     check_missing_broker()
     check_profiles()
     check_background_jobs()
+    check_own_session()
+    check_push_diff()
     check_reviews()
     check_review_box()
     check_hangup()

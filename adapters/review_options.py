@@ -104,7 +104,23 @@ def add_progress(folder):
     runner.write_text(script)
     shutil.copy2(Path(__file__).with_name("judge-progress.mjs"),folder/"workflows/judge-progress.mjs")
 
-def local_runner(root,folder,third,custom=False):
+OWN_REFUSAL="the user's own pull request takes the loop of skills/review/own-pr.md"
+
+def own_projection(script):
+    """Build a planner with no worker or drafting path for the author's PR."""
+    guard='[ "$AUTHOR" != "$(gh api user --jq .login)" ] || { echo "review-start: '+OWN_REFUSAL+'" >&2; exit 2; }'
+    setup='${PLAN:+--plan-only} --scope "$SCOPE" --preset "$PRESET" --own-pr no'
+    end='  [ -z "$PLAN" ] || exit 0'
+    if any(script.count(k)!=1 for k in (guard,setup,end,"printf ':: prefill %s")) or not (
+            script.index(guard)<script.index(setup)<script.index("printf ':: prefill %s")<script.index(end)):
+        raise ValueError("Runner changed. Check the own-PR planner.")
+    check='[ "$PREFILL" = 1 ] && [ -n "$AUTHOR" ] && [ "$AUTHOR" = "$(gh api user --jq .login)" ] || { echo "review-start: expected planning for your own PR" >&2; exit 2; }'
+    return (script.split(end)[0].replace(guard,check)
+            .replace(setup,'--plan-only --scope "$SCOPE" --preset "$PRESET" --own-pr yes')
+            +'  exit 0\nfi\nexit 2\n')
+
+
+def local_runner(root,folder,third,custom=False,own_plan=False):
     """Build the optional runner only in an isolated profile, never in the checkout."""
     source=runner_scripts(root)
     copied=("review_profile.py","review-plan.py","review-setup.sh","review-start.sh",
@@ -130,6 +146,9 @@ def local_runner(root,folder,third,custom=False):
         if script.count(marker)!=1:raise ValueError("Runner changed. Check the review profile reader.")
         local='CONFIG=$HERE/../'+settings_file(root).name+'\n'
         start.write_text(script.replace(marker,local+marker))
+    if own_plan:
+        start=folder/"review-start.sh"
+        start.write_text(own_projection(start.read_text()))
     add_progress(folder)
     copied+=("workflows/judge-progress.mjs",)
     spec=importlib.util.spec_from_file_location("local_profile",folder/"review_profile.py")
@@ -137,7 +156,7 @@ def local_runner(root,folder,third,custom=False):
     spec.loader.exec_module(module)
     return module,digest([str(source),*((folder/key).read_text() for key in copied)])
 
-def prepare(root,o,batch=False,launch=False,save=False):
+def prepare(root,o,batch=False,launch=False,save=False,own_plan=False):
     data,models,pipeline,resolver=catalog(root)
     if not isinstance(o,dict) or set(o)-set(CHOICES)-set(TARGET)-{"profile","stages","model","harness"}:
         raise ValueError("Unknown review option")
@@ -223,7 +242,7 @@ def prepare(root,o,batch=False,launch=False,save=False):
         with tempfile.TemporaryDirectory() as tmp:
             if third or instrument:
                 folder=Path(tmp)/"runner"
-                resolver,revision=local_runner(root,folder,third,custom)
+                resolver,revision=local_runner(root,folder,third,custom,own_plan)
             if third:
                 original=profiles.pop(profile)
                 profile+="-"+revision
@@ -352,6 +371,9 @@ def jobs(root):
                 row=json.loads(path.read_text())
                 if not active and row["state"] in ("planning","starting","running"):
                     row.update(state="failed",message="Interrupted. Retry with the saved settings.")
+                if row.get("message")==OWN_REFUSAL:
+                    row.update(own=True,reason="own",message="No chat started. Your PR uses the fix workflow.")
+                if row["state"]=="handed_off" or active and row.get("own") and row["state"] in ("ready","failed"):continue
                 rows.append(row)
         except (OSError,ValueError,KeyError):continue
     return rows
@@ -362,6 +384,8 @@ def sidebar_jobs(rows,pending):
     for job in pending:
         if job["state"] not in labels:continue
         name=job["target"]
+        if job["state"]=="failed" and any(r.get("path") and not r.get("worktree") and
+                r["name"].lower()==name.lower() and r["time"]>job["updated"]/1000 for r in rows):continue
         current=next((r for r in rows if not r.get("worktree") and r["name"].lower()==name.lower()
                       and (r.get("active") or abs(r["time"]-job["updated"]/1000)<5)),None)
         if current and current.get("path") and current["active"]:continue
@@ -369,7 +393,7 @@ def sidebar_jobs(rows,pending):
             current={"name":name}
             rows.append(current)
         current.update(time=job["updated"]/1000,active=job["state"] in ("planning","starting"),
-                       stage=labels[job["state"]],job=job)
+                       stage="Start fixes" if job.get("reason")=="own" else labels[job["state"]],job=job)
 
 
 def run_job(path,job,command,root):
@@ -403,6 +427,31 @@ def run_job(path,job,command,root):
         save("failed",message=str(error)[:300])
 
 
+def pull_info(target):
+    repo,num=target.split("#")
+    owner,name=repo.split("/")
+    query="query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){viewerDidAuthor headRefOid}}}"
+    try:
+        result=subprocess.run(["gh","api","graphql","-f","query="+query,"-f","owner="+owner,"-f","name="+name,"-F","n="+num],
+                              capture_output=True,text=True,timeout=15,check=True)
+        pr=json.loads(result.stdout)["data"]["repository"]["pullRequest"]
+        if type(pr["viewerDidAuthor"]) is bool and re.fullmatch("[0-9a-f]{40}",pr["headRefOid"]):
+            return pr["viewerDidAuthor"],pr["headRefOid"]
+    except (OSError,subprocess.SubprocessError,ValueError,KeyError,TypeError):pass
+    raise ValueError("Couldn’t verify the PR author and revision. Check the PR link and GitHub access.")
+
+
+def lock_job(root,target):
+    folder=location(root,"state")/"jobs"/digest(target.lower())
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    lock=(folder/"lock").open("a")
+    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise ValueError("Already running. Open Reviews to track it.") from None
+    return lock
+
+
 def enqueue(root,mode,target,raw):
     # Accept only a single PR and typed options. No command, approval flag or
     # executable path can be supplied by a client.
@@ -410,17 +459,19 @@ def enqueue(root,mode,target,raw):
         raise ValueError("Enter one PR link or owner/repository#number")
     opts=json.loads(raw)
     if not isinstance(opts,dict) or not supports_prefill(root) or opts.get("source"):raise ValueError("This runner cannot prefill a standard review")
-    args,view=prepare(root,opts,launch=True)
-    folder=location(root,"state")/"jobs"/digest(target.lower())
-    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-    path=folder/"job.json"
-    with (folder/"lock").open("a") as lock:
-        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:raise ValueError("Already running. Open Reviews to track it.") from None
+    with lock_job(root,target) as lock:
+        path=Path(lock.name).with_name("job.json")
+        own,head=pull_info(target)
+        if own and mode=="review":
+            prepare(root,opts)
+            if opts.get("head",head)!=head:
+                raise ValueError("This PR changed. Prefill the latest revision before starting fixes.")
+            return {"route":"fix","head":head}
+        args,view=prepare(root,opts,launch=True,own_plan=own)
         command=[str(view/"runner/review-start.sh"),"--ceiling",opts.get("estimate","50"),*args]
         if mode=="prefill":command.append("prefill")
         command.append(target)
-        job=dict(target=target,options=opts,mode=mode,state="planning" if mode=="prefill" else "starting",
+        job=dict(target=target,options=opts,mode=mode,own=own,state="planning" if mode=="prefill" else "starting",
                  updated=int(time.time()*1000))
         write(path,job)
         if os.fork()==0:

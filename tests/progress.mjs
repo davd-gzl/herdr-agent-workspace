@@ -175,7 +175,8 @@ const widget=()=>{
   }});
   return obj;
 };
-const ui={...api,sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
+const terminalClicks=[];
+const ui={...api,openReviewTerminal:(_,path)=>terminalClicks.push(path),sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
   h_flex:widget,v_flex:widget,div:widget,svg:widget,settings:()=>({}),phase};
 const Desk=new Function(...Object.keys(ui),load("main").replace("default class","class")+";return Desk")(...Object.values(ui));
 new Desk().reviewRows({},[{...early,title:"fix(core): handle missing values",active:false}],[],widget);
@@ -186,16 +187,25 @@ const rendered=Object.create(Panel.prototype);
 rendered.token=JSON.stringify(state["workspace.reviewPanel"]={run:"linked"});
 rendered.row=early;
 rendered.render({});
+const desk=new Desk();
+const hideRow={...early,active:false};
+desk.reviewRows({},[hideRow],[],widget);
+clicks.get("review-0-hide")({}, {stop_propagation(){},notify(){}});
+desk.reviewRows({},[hideRow],[],widget);
+assert.equal(desk.visibleReviews.length,0);
+desk.reviewRows({},[{...hideRow,run:"next"}],[],widget);
+assert.equal(desk.visibleReviews.length,1);
+state["workspace.hiddenReviews"]={};
 assert.equal(clicks.has("rp-reference"),false);
 clicks.get("rp-chat")();
-assert.deepEqual(openedPages,[
-  ["detail","early/linked"],["detail","early/linked","Plan",{openChat:true}],
-  ["detail","early/linked","Plan",{openChat:true}]
-]);
+assert.deepEqual(openedPages,[["detail","early/linked"]]);
+assert.deepEqual(terminalClicks,["early/linked","early/linked"]);
 clicks.get("rp-full")();
 assert.deepEqual(openedPages.pop(),["detail","early/linked","Plan",undefined]);
 
-const fullApi={...ui,theme:()=>({}),svg:widget,elapsed:()=>"2m",dayMonth:()=>"01/01",
+const timelineIcons=[];
+const modelIcon=new Function("image","svg","theme",load("editor")+";return modelIcon")(path=>{timelineIcons.push(path);return widget();},widget,()=>({}));
+const fullApi={...ui,modelIcon,theme:()=>({}),svg:widget,elapsed:()=>"2m",dayMonth:()=>"01/01",
   TextView:{markdown:widget,html:widget}};
 const {reviewData,reviewList,stageGroups,decisionChoices,Full}=new Function(...Object.keys(fullApi),
   dialog+";return {reviewData,reviewList,stageGroups,decisionChoices,Full:Dialog}")(...Object.values(fullApi));
@@ -240,34 +250,85 @@ assert.equal(all[0].path,"early/linked");
 assert.equal(reviewList({list:[]},[early],"#283",7,5000).length,1);
 assert.deepEqual(reviewList({list:[]},[early],"unrelated",0),[]);
 assert.deepEqual(reviewList({list:[]},[early],"",7,9*86400000),[]);
-const localChat={...ui,home:()=>"/home/example",closeOverlay:()=>{},standalone:()=>false,
-  exec:async(_,args)=>({code:0,stdout:JSON.stringify(args[0]==="chat"?{kind:"external",id:"original",key:"projects/sample"}:
-    {kind:"external",id:"original",key:"projects/sample",messages:[["assistant","Sample"]]})})};
-const ChatDialog=new Function(...Object.keys(localChat),dialog+";return Dialog")(...Object.values(localChat));
-const review=Object.assign(Object.create(ChatDialog.prototype),{path:"early/linked",data:{roundKey:"projects/sample"}});
-const before=calls.length;
-review.findChat(cx,true);
-await task;
-assert.equal(calls.length,before);
-assert.equal(review.conversation.messages[0][1],"Sample");
-const focusApi={...localChat,panes:()=>[{tab:"review",terminal:"t1",pane:"p1"},{tab:"review",zoomed:true,pane:"p2"}],
-  exec:async(_,args)=>({code:0,stdout:JSON.stringify(args[0]==="chat"?
-    {kind:"focus",id:"original",key:"projects/sample",terminal:"t1"}:{documents:{"design-comment.md":"Text"}})})};
-const FocusDialog=new Function(...Object.keys(focusApi),dialog+";return Dialog")(...Object.values(focusApi));
-const focusReview=Object.assign(Object.create(FocusDialog.prototype),{p:{},path:"early/linked",data:{roundKey:"projects/sample"}});
-state["workspace.tabViews"]={review:"main"};
-focusReview.post={file:"design-comment.md",body:"Changed",ai:true};
-focusReview.findChat(cx,true);
-await task;
-assert.equal(state["workspace.preparePost"],undefined);
-assert.match(focusReview.chatError,/Draft changed/);
-focusReview.post={file:"design-comment.md",body:"Text",ai:true};
-focusReview.findChat(cx,true);
-await task;
-assert.deepEqual(calls.slice(before),[["pane.zoom",{pane:"p2"}],["pane.focus",{pane:"p1"}]]);
-assert.equal(state["workspace.tabViews"].review,"chat");
-assert.equal(state["workspace.preparePost"].id,"original");
-assert.equal(state["workspace.preparePost"].ai,true);
+// Review clicks go straight to the original CLI. A post still needs a composer.
+{
+  const events=[],closed=[],options={kind:"external",id:"original",key:"projects/sample",folder:"/home/example/Projects/agent-workspace"};
+  const localChat={...fullApi,home:()=>"/home/example",closeOverlay:id=>closed.push(id),standalone:()=>false,
+    spaces:()=>[space],terminals:()=>[{address:"t1",state:"live",pid:42},{address:"t2",state:"done",pid:6}],
+    panes:()=>[{tab:"review",terminal:"t1",pane:"p1"},{tab:"review",zoomed:true,pane:"p2"}],
+    exec:async(file,args)=>{
+      events.push(args);
+      if(args[0]==="do")return {code:0,stdout:JSON.stringify({tab:"new-tab"})};
+      if(args[0]==="chat")return {code:0,stdout:JSON.stringify(options)};
+      return {code:0,stdout:JSON.stringify({documents:{"design-comment.md":"Text"}})};
+    }};
+  const {openReviewTerminal:open,Dialog:ChatDialog}=new Function(...Object.keys(localChat),dialog+
+    ";return {openReviewTerminal,Dialog}")(...Object.values(localChat));
+  const review=Object.assign(Object.create(ChatDialog.prototype),{p:{screen:"detail",overlay:"review",historyOverlay:"history"},
+    path:"early/linked",data:{roundKey:"projects/sample",name:"owner/repo#7"}});
+  const go=post=>open(review,review.path,review.data,cx,post);
+  const before=calls.length;
+  review.chatButton();
+  clicks.get("review-chat")({},cx);
+  go();
+  await task;
+  assert.deepEqual(events,[["chat","early/linked","t1:42"]]);
+  assert.equal(calls.length,before);
+  assert.deepEqual(closed,[]);
+  assert.match(review.chatError.message,/outside Herdr/);
+  assert.equal(review.chatPending,null);
+  options.kind="context";
+  go();await task;
+  assert.match(review.chatError.message,/identify/);
+  assert.equal(calls.length,before);
+  Object.assign(options,{kind:"focus",terminal:"t1"});
+  state["layout"]="agent-workspace-plus";
+  state["workspace.tabViews"]={review:"chat",other:"chat"};
+  go();await task;
+  assert.equal(review.chatError,null);
+  assert.deepEqual(calls.slice(before),[["pane.zoom",{pane:"p2"}],["pane.focus",{pane:"p1"}]]);
+  assert.deepEqual(closed.splice(0),["review","history"]);
+  assert.deepEqual(state["workspace.tabViews"],{review:"main",other:"chat"});
+  assert.equal(state["workspace.focusChat"],undefined);
+  assert.equal(state["workspace.preparePost"],undefined);
+  options.terminal="t9";
+  go();await task;
+  assert.deepEqual(events.at(-1),["do","terminal.keep",JSON.stringify({terminal:"t9",place:"tab"})]);
+  assert.equal(state["workspace.tabViews"]["new-tab"],"main");
+  delete options.terminal;
+  options.kind="resume";
+  for(const same of [true,false]){
+    state["workspace.tabViews"]["new-tab"]="chat";
+    space.active=same;
+    space.folder="/home/example/Projects/agent-workspace";
+    options.folder=space.folder+(same?"":"/linked");
+    go();go();await task;
+    const [command,action,spec]=events.at(-1);
+    assert.equal(command,"do");
+    assert.equal(action,same?"tab.new":"space.new");
+    const config=JSON.parse(spec);
+    assert.equal(config.folder,options.folder);
+    assert.deepEqual(config.argv,[...(same?[]:["/usr/bin/env","WS_ROOT="+options.folder]),
+      "/home/example/.config/herdr-app/mods/workspace-plus/bin/ws-session","start","--id-env","HC_TERMINAL_ID",
+      "claude","review-chat",options.key,"original"]);
+    assert.deepEqual(state["workspace.tabViews"],{review:"main",other:"chat","new-tab":"main"});
+  }
+  delete space.active;delete space.folder;
+  assert.equal(events.filter(e=>e[0]==="do").length,3);
+  Object.assign(options,{kind:"focus",terminal:"t1"});
+  go({file:"design-comment.md",body:"Changed",ai:true});
+  await task;
+  assert.equal(state["workspace.preparePost"],undefined);
+  assert.match(review.chatError.message,/Draft changed/);
+  go({file:"design-comment.md",body:"Text",ai:true});
+  await task;
+  assert.equal(state["workspace.tabViews"].review,"chat");
+  assert.equal(state["workspace.preparePost"].id,"original");
+  assert.equal(state["workspace.preparePost"].ai,true);
+  delete state["workspace.preparePost"];delete state["workspace.focusChat"];
+  delete state["workspace.tabViews"];delete state.layout;
+}
+
 const {judgeCounts}=await import("../adapters/findings.mjs");
 const jobs=["first.ts+1:6","next.ts+1:2-2","next.ts+1:2-2:second","first.ts+1:6:settle","first.ts+1:6:more","third.ts:A-lines"]
   .map(label=>({kind:"judge",label:"judge:"+label+"@example",name:label}));
@@ -411,12 +472,47 @@ await task;
 assert.equal(editor.validated(true),null);
 assert.ok(editor.validated(false));
 const startCalls=[];
-const startApi={...localChat,openProgress:()=>{},followReview:()=>{},run:(...args)=>startCalls.push(args)};
+const startApi={...ui,home:()=>"/home/example",closeOverlay:()=>{},standalone:()=>false,
+  openProgress:()=>{},followReview:()=>{},run:(...args)=>startCalls.push(args)};
 const StartReview=new Function(...Object.keys(startApi),dialog+";return Dialog")(...Object.values(startApi));
 const testReview=Object.assign(Object.create(StartReview.prototype),{query:ref,p:{},editor});
 testReview.start("plan",ref,false);
 assert.equal(startCalls[0][0],"space.new");
 assert.equal(startCalls[0][1].argv.at(-3),"plan");
+// An own-PR Start passes the exact saved settings to the native terminal once.
+{
+  const head="a".repeat(40),options={profile:"custom",estimate:"12"};
+  const launched=[],closed=[],queued=[];
+  const router={...startApi,closeOverlay:id=>closed.push(id),exec:async(file,args)=>{
+    if(args[0]==="enqueue"){
+      queued.push(args);
+      return {code:0,stdout:JSON.stringify({route:"fix",head})};
+    }
+    assert.equal(args[0],"do");
+    launched.push(JSON.parse(args[2]));
+    return {code:0,stdout:JSON.stringify({tab:"fix-tab"})};
+  }};
+  const Form=new Function(...Object.keys(router),dialog+";return Dialog")(...Object.values(router));
+  const build=()=>Object.assign(Object.create(Form.prototype),{
+    query:ref,p:{overlay:"new",historyOverlay:"history",job:{state:"failed",reason:"own",own:true,target:ref}},
+    editor:{cfg:{prefill:true},validated:()=>options}
+  });
+  const form=build();
+  form.start("review",ref,false,cx);
+  form.start("review",ref,false,cx);
+  await task;
+  assert.equal(queued.length,1);
+  assert.equal(launched.length,1);
+  assert.deepEqual(launched[0].argv.slice(-4,-1),["claude","fix",ref]);
+  assert.deepEqual(JSON.parse(launched[0].argv.at(-1)),{...options,head});
+  assert.deepEqual(closed,["new","history"]);
+  const plan=build();
+  plan.start("plan",ref,false,cx);
+  await task;
+  assert.equal(queued[1][1],"prefill");
+  assert.equal(launched.length,1);
+  assert.ok(plan.error && !plan.started);
+}
 // Both single-PR choices leave the active chat alone. A saved plan pins its revision.
 {
   const options={profile:"opus",head:"a".repeat(40),scope:"full"};
@@ -497,6 +593,9 @@ assert.equal(draftTable("| A | B |\n| --- | --- |\n| escaped \\| pipe | 2 |"),nu
 assert.equal(draftParts("# Unstructured draft"),null);
 const header="# Review: [#1](link)\nEvent: COMMENT\nVerdict: COMMENT. Check this.\nModel: example\nCommit: abc\n";
 assert.deepEqual(draftParts(header+"\n## Body\n\nText"),{verdict:"**COMMENT** Check this.",body:"Text"});
+const postedReview=header.replace("Event:","Posted: https://example.org/1\nEvent:")+"Round: 2. Private notes.\n\n### Finders and judges\n\n## Body\n\nAction\n\n## SKIP test.py:123 [gh](url)\nNotes";
+assert.equal(draftParts(postedReview,true).body,"Action");
+assert.ok(draftParts(postedReview).body.includes("Private notes."));
 assert.match(draftParts(header+"Overview: [summary](link)\nRound: 3").body,/\[summary\]\(link\)/);
 {
   const summary="A student opens one document.\nThe link now expires.";
@@ -534,10 +633,8 @@ assert.match(draftParts(header+"Overview: [summary](link)\nRound: 3").body,/\[su
   view.path="missing";
   assert.equal((await view.loadReview()).prSummary,undefined);
   assert.equal(view.preview.path,"missing");
-  view.autoChat=true;
-  assert.equal((await view.loadReview()).prSummary,undefined);
-  assert.equal(view.preview,null);
-  assert.deepEqual(read.at(-1),["missing"]);
+  view.path="early";
+  assert.equal((await view.loadReview()).prSummary,intro);
 }
 assert.ok(clicks.has("section-Plan"));
 clicks.clear();
@@ -580,7 +677,18 @@ assert.ok(!copy.includes("Recorded proof"));
 sheet.select("Workflow",cx);
 sheet.data.bounds.push({file:"src/todo.js",line:3,guards:"Needs evidence",reports:[{finder:2}]});
 sheet.select("Plan",cx);copy.length=0;sheet.detail();
-assert.ok(copy.includes("1 of 2 bounds lack evidence"));
+assert.ok(copy.includes("1 bound needs evidence · 2 total"));
+{
+  const before=sheet.data;
+  sheet.data={...before,status:"finished",fix:{verdict:"APPROVE",reason:"No changes needed.",checks:"Two tests passed. Lint was not run."},
+    config:{...before.config,settings:[{key:"scope",value:"lean"}]},
+    files:["claims.md"],findings:[{index:1,title:"First check",state:"REFUTED",band:"Warning"},
+      {index:2,title:"Second check",state:"REFUTED",band:"",judges:[{state:"REFUTED",details:"The outputs matched. Other details."}]}]};
+  copy.length=0;sheet.detail();
+  for(const s of ["Local verdict · APPROVE","No changes needed.","Lint was not run.","Warning × 1 · Unrated × 1","The outputs matched."])assert.ok(copy.includes(s),s);
+  clicks.get("result-2")({},cx);assert.equal(sheet.page,"Findings");assert.equal(sheet.item,2);
+  sheet.data=before;sheet.select("Plan",cx);sheet.detail();
+}
 clicks.get("coverage")({},cx);
 assert.equal(sheet.page,"Bounds");
 copy.length=0;sheet.detail();
@@ -713,7 +821,7 @@ sheet.select("Plan",cx);
 // Keep all four token measures separate and exclude reused jobs from the total.
 const sampleUsage={input_tokens:0,output_tokens:2345,cache_read_input_tokens:410000,cache_creation_input_tokens:12533};
 sheet.data={...fixture,documents:null,config:{...fixture.config,settings:[{key:"preset",value:"full"}]},
-  stages:[{...sampleUsage,state:"done",kind:"find",label:"find-a",name:"First task"},
+  stages:[{...sampleUsage,model:"claude-example",state:"done",kind:"find",label:"find-a",name:"First task"},
     {state:"done",kind:"find",label:"find-b",name:"Second task"},
     {...sampleUsage,state:"cached",kind:"find",label:"find-c",name:"Reused"}],
   findings:[{state:"CONFIRMED",index:1,band:"Note"},{state:"PLAUSIBLE",index:2,title:"Check retry"}]};
@@ -726,6 +834,23 @@ assert.equal(sheet.item,2);
 sheet.select("Workflow",cx);
 copy.length=0;sheet.detail();
 assert.ok(copy.includes("Cache read")&&copy.includes("Cache write"));
+assert.ok(copy.includes("Total · 424,878 tokens")&&copy.includes("Partial"));
+assert.ok(timelineIcons.includes("icons/claude.svg"));
+{
+  const before=sheet.data;
+  const label="find:bound-1:topic1+topic2@example";
+  sheet.data={...before,stages:[{kind:"find",label,state:"running",topicTitle:"Message ordering",
+    topicChecks:[{number:1,text:"Keep the original order."},{number:2,text:"Deliver each message once."}]}],
+    config:{...before.config,finders:[{label,bundle:"bound-1",angles:["topic1","topic2"],owns:[],checks:[]}]}};
+  for(const selected of [null,label]){
+    sheet.selected=selected;
+    copy.length=0;sheet.detail();
+    for(const value of ["Message ordering","Keep the original order.","Deliver each message once."])
+      assert.equal(copy.filter(t=>t===value).length,1,value);
+    assert.ok(!copy.some(t=>/topic[12]|bound-1/.test(t)));
+  }
+  sheet.data=before;sheet.selected=null;
+}
 assert.ok(clicks.has("sort-cache_read_input_tokens")&&clicks.has("sort-cache_creation_input_tokens"));
 sheet.select("Artifacts",cx);
 sheet.data.files=["claims.md","comment_sample.md","report.md","report.md","other.md"];

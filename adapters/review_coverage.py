@@ -24,6 +24,85 @@ def record(directory, name):
         return {}
 
 
+def finder_topics(tree, key, detail):
+    """Resolve the runner's numbered assignments, never infer a check from its outcome."""
+    stages = [s for s in detail["stages"] if s["label"].startswith(("find:bound-", "find:topic:"))]
+    if not stages:
+        return
+    directory = round_path(tree, key)
+    if directory != tree/key:
+        return
+    rows = {}
+    for line in read(directory, "run-local.log").splitlines():
+        match = re.fullmatch(r"(find:bound-\d+:topic\d+(?:\+topic\d+)*), bound: group (.+), \d+ bounds?; .*", line)
+        loose = re.fullmatch(r"(find:topic:topic\d+), topic: (.+); topic\d+", line)
+        if match or loose:
+            label, title = (match or loose).groups()
+            rows[label] = title.strip()
+    for stage in stages:
+        label = stage["label"].split("@")[0]
+        if label in rows:
+            stage["topicTitle"] = rows[label]
+    if not any(s["label"].startswith("find:bound-") for s in stages):
+        return
+
+    # The logged group names survive cleanup. Individual statements live in
+    # the launch record or the matching own-PR setup, including during a run.
+    packing = record(directory, "packing.json")
+    sha, target = packing.get("sha"), packing.get("target")
+    if not (target and isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha)
+            and sha.startswith(directory.name.split("-")[-1])):
+        return
+    def assignments(args):
+        if not isinstance(args, dict) or args.get("round_dir") not in (key, str(directory)):
+            return {}
+        if args.get("target", args.get("pr")) != target or args.get("sha", args.get("pr_head")) != sha:
+            return {}
+        topics = args.get("topics", [])
+        groups = args.get("topic_groups", [])
+        if not isinstance(groups, list) or not isinstance(topics, list):
+            return {}
+        # Number loose topics first, then the groups in runner order.
+        loose = topics.copy()
+        grouped = []
+        for group in groups:
+            lines = group.get("topics") if isinstance(group, dict) else None
+            if not lines:
+                continue
+            if not isinstance(lines, list) or not all(isinstance(t, str) and t.strip() for t in lines):
+                return {}
+            grouped.append((group.get("group"), lines))
+            for text in lines:
+                if text in loose:
+                    loose.remove(text)
+        number = len(loose) + 1
+        result = {}
+        for i, (name, lines) in enumerate(grouped, 1):
+            names = "+".join(f"topic{j}" for j in range(number, number + len(lines)))
+            label = f"find:bound-{i}:{names}"
+            if rows.get(label) and rows[label] == name:
+                result[label] = [dict(number=j, text=text) for j, text in enumerate(lines, number)]
+            number += len(lines)
+        return result
+
+    checks = assignments(record(directory, "launch.json").get("args"))
+    if not checks and read(directory, "loop"):
+        scratch = tree/".worktrees/scratch"
+        if scratch.resolve() == scratch:
+            for folder in scratch.glob("*"):
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                for name in ("args.json", "round/args.json"):
+                    candidate = assignments(record(folder, name))
+                    if candidate and checks and candidate != checks:
+                        return  # Two competing setups. Keep only the logged titles.
+                    checks = candidate or checks
+    for stage in stages:
+        label = stage["label"].split("@")[0]
+        if label in checks:
+            stage["topicChecks"] = checks[label]
+
+
 def safe_file(name):
     return isinstance(name, str) and bool(name) and not re.search(r"[:\\\x00-\x1f]", name) and not (
         name.startswith("/") or any(part in ("", ".", "..") for part in name.split("/")))
@@ -34,6 +113,23 @@ def review(tree, key):
     if directory != tree/key:
         raise ValueError("Review directory moved")
     args = record(directory, "launch.json").get("args", {})
+    # Own-PR rounds are assembled without a launch file. Only use artifacts
+    # pinned to this exact round. Never run the saved assembly command.
+    if not (directory/"launch.json").exists() and read(directory, "loop"):
+        result = record(directory, "result.json")
+        head = result.get("sha")
+        if not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{40}", head):
+            raise ValueError("Missing fix revision")
+        args = dict(pr_head=head, round_dir=key, file_kinds={})
+        base = re.search(r"(?:^|\s)--sha "+head+r" --base ([a-f0-9]{40})(?:\s|$)", str(result.get("assemble", "")))
+        if base:
+            args["base_sha"] = base[1]
+        packing = record(directory, "packing.json")
+        if packing.get("sha") == head and packing.get("target") == result.get("target"):
+            for bundle in packing.get("bundles", []):
+                for name in bundle.get("files", []):
+                    if safe_file(name):
+                        args["file_kinds"][name] = "code" if bundle.get("label") == "code" else "other"
     sha = args.get("pr_head", "")
     if not (args.get("round_dir") == key and re.fullmatch("[a-f0-9]{40}", sha or "")
             and sha.startswith(directory.name.split("-")[-1])):
@@ -62,6 +158,45 @@ def repository(tree, directory, args, sha):
                 return repo
         except (OSError, subprocess.SubprocessError):
             continue
+
+
+def fix_summary(tree, key, detail):
+    """Use the recorded local outcome, never infer publication or passing CI."""
+    directory, args, sha = review(tree, key)
+    ref = detail.get("target") or {}
+    target = str(ref.get("repo"))+"#"+str(ref.get("number"))
+    result = record(directory, "result.json")
+    if not read(directory, "loop") or result.get("sha") != sha or result.get("target") != target:
+        return
+    fix = detail["fix"] = {"revision":sha}
+    if detail.get("titleFrom") == "slug":
+        repo = repository(tree, directory, args, sha)
+        if repo:
+            try:
+                subject = git(repo, "show", "--no-patch", "--no-show-signature", "--format=%s", sha).decode("utf8", "replace").strip()
+            except (OSError, subprocess.SubprocessError):
+                subject = ""
+            if subject:
+                detail.update(title=subject, titleFrom="commit")
+    claims = read(directory, "claims.md")
+    header = re.match(r"# Claims: "+re.escape(target)+r" round (\d+), ([a-f0-9]{7,40})\b([^\n]*)", claims)
+    if not header or not sha.startswith(header[2]) or header[1] != directory.name.split("-")[0]:
+        return
+    preset = re.search(r", ([a-z-]+) review\s*$", header[3])
+    settings = detail.get("config", {}).get("settings", [])
+    if preset and not any(x.get("key") == "preset" for x in settings):
+        settings.append(dict(key="preset", value=preset[1]))
+    if detail.get("status") != "finished" or result.get("stopped"):
+        return
+    verdict = re.search(r"^Verdict: (APPROVE|REQUEST[_ ]CHANGES|COMMENT)\b[. ,:;-]*(.*)$",
+                        claims.split("\n## ",1)[0], re.M)
+    if verdict:
+        fix.update(verdict=verdict[1].replace("_"," "), reason=verdict[2].strip())
+    if fix.get("verdict") == "APPROVE" and re.search(r"^`round stop`: [^\n]*\. No fix to apply\.$", claims, re.M):
+        fix["reason"] = "No fix to apply."
+    checks = re.search(r"^Local checks at ([a-f0-9]{7,40}):[ \t]*(.+?)(?=\n\s*\n|\n#|\Z)", claims, re.M | re.S)
+    if checks and sha.startswith(checks[1]):
+        fix["checks"] = " ".join(checks[2].split())
 
 
 def blob(repo, sha, path):
@@ -240,12 +375,23 @@ def completeness(text, files, sha):
             active = False
             continue
         row = cells(line)
-        if len(row) != 5:
+        if len(row) not in (4, 5):
+            active = False
             continue
-        if row[0].lower() in ("bound", "property", "guarantee") and row[1].lower()=="source":
-            active = "open" in row[4].lower()
-        elif active and not re.fullmatch(r"[-: ]+", row[0]):
-            rule, source, who, evidence, todo = row
+        if row[0].lower() in ("bound", "property", "guarantee"):
+            # Earlier rounds put the source at the start of the bound.
+            active = len(row) if (row[1].lower() in (("source",) if len(row) == 5 else ("found by","finder"))
+                                  and "evidence" in row[-2].lower() and "open" in row[-1].lower()) else False
+        elif active == len(row) and not re.fullmatch(r"[-: ]+", row[0]):
+            if active == 4:
+                combined, who, evidence, todo = row
+                source, sep, rule = combined.partition(", ")
+                if not sep:
+                    rule, source = combined, ""
+            else:
+                rule, source, who, evidence, todo = row
+            if re.fullmatch(r"[0-9, and]+", who):
+                who = ("Finders " if "," in who or " and " in who else "Finder ") + who
             checks = locations(source, files, sha)
             cited = {name: path for name, path in aliases.items() if "\x60"+name+"\x60" in evidence}
             notes.append(dict(rule=rule, source=source, refs=checks, who=who, evidence=evidence, todo=todo, cited=cited))
@@ -266,7 +412,7 @@ def assess(item, sha):
     if "fail" in results:
         return ("Contradicted", "Checks disagree on this revision." if "pass" in results else
                 "A recorded check failed for this property.", "Reproduce the failing case and compare the expected and observed results.")
-    if present(todo) and not re.match(r"^none(?:;| on |$)", todo, re.I):
+    if present(todo) and not re.match(r"^none(?:;| on | run$|$)", todo, re.I):
         why = "The final review left a check open." if present(evidence) or "pass" in results else "The review records an open check without supporting evidence."
         if re.search(r"\b(branch|version|revision)\b|\x60[^ ]+/v\d+", todo, re.I):
             why = "The cited checks do not establish behavior on the required version."
@@ -287,10 +433,15 @@ def assess(item, sha):
     if not present(evidence):
         return ("Unverified", "No supporting result was recorded.",
                 "Exercise this rule at the reviewed revision and record the expected and actual outcomes.")
+    missed = re.search(r"([^.!?\n]+?) (?:was|were) not rerun\b", evidence, re.I)
+    if missed:
+        scope = missed[1].strip().rstrip(".")
+        return ("Partial", "The recorded result covers only the cases rerun.",
+                "Repeat " + scope[0].lower() + scope[1:] + " on this revision.")
     if re.search(r"\b(unverified|not tested|not run|not checked|not exercised|untested|could not)\b", evidence, re.I):
         return ("Partial", "The evidence describes a limit on what was checked.",
                 "Repeat the missing check at this revision and capture its result.")
-    if item.get("cited") or re.search(r"\b(test_\w+|suite|ran|passed|tests?|Test[A-Z]\w+)\b", evidence):
+    if item.get("cited") or re.search(r"\b(test_\w+|suite|ran|passed|tests?|Test[A-Z]\w+|row \d+['’]s run)\b", evidence):
         return ("Test cited", "The report cites a test. Its full run record is missing.",
                 "Link the exact case, revision, command and outcome.")
     return ("Inspected", "Only a review note is available.",
@@ -316,6 +467,7 @@ def index(tree, key):
     linked = set()
     for item in items:
         item["notes"] = []
+        item["related"] = sorted({int(n) for n in re.findall(r"\b(?:row|candidate)\s+#?(\d+)\b", item["evidence"], re.I)})
         for ref in item["refs"]:
             linked.add(ref)
             for bound in reports.get(ref, []):
