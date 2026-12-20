@@ -4,24 +4,29 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 import sys
 
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0,str(here))
 from approvals import api
-from launch import launch
+from launch import launch, Hangup, on_hangup, outlive, history
 import uuid
 home=Path.home()
 root=Path(os.environ.get("WS_ROOT",home/"Projects/agent-workspace"))
 tools=home/".local/bin"
 
 from review_options import prepare, defaults
+import fix_mode
 
 def start(address,agent, *prompt):
     provider=agent
     cap=None
     review_root=None
+    fix=None
+    review=None
     link_review=False
     commands = {"claude": ["claude"], "codex": ["codex", "--no-daemon"], "vibe": ["vibe"]}
     if agent=="budget" and len(prompt)==3 and prompt[0] in ("claude","vibe"):
@@ -37,17 +42,31 @@ def start(address,agent, *prompt):
         from review_chat import command as chat_command
         commands["claude"]=chat_command(root,prompt[1],prompt[2])
         prompt=[]
-    elif agent=="claude" and len(prompt) in (2,3) and prompt[0] in ("plan","review"):
+    elif agent=="claude" and len(prompt) in (2,3) and prompt[0] in ("plan","review","fix"):
         mode,query,*prefs=prompt
-        link_review=mode=="review"
         if len(query)>4000 or not query.strip(): sys.exit("Invalid review request")
         opts=json.loads(prefs[0]) if prefs else defaults(root)
         single=re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*",query)
+        # The user's own pull request takes the own-PR loop, which review-start.sh refuses.
+        pr=fix_mode.pull(query) if single else None
+        if mode=="fix" and not (pr and fix_mode.own(pr)):sys.exit("Fix mode takes one pull request of your own, owner/repo#number")
+        if mode=="review" and pr and fix_mode.own(pr):mode="fix"
+        link_review=mode in ("review","fix")
         words,review_root=prepare(root,opts,batch=not single,launch=True)
-        if review_root:
+        settings="review.json" if review_root and (review_root/"review.json").is_file() else "models.json"
+        # Someone else's pull request: review-start.sh works in a box holding a clone the host fetched.
+        if mode in ("review","plan") and pr and not fix_mode.own(pr):
+            review=fix_mode.review_box(root,query,pr)
+        if mode=="fix":
+            fix=fix_mode.prepare(root,pr)
+            runner='"$WORKSPACE_ROOT/runner"' if review_root and (review_root/"runner").is_dir() else "./scripts"
+            commands["claude"]+=["--append-system-prompt",
+                f"Resolve review models from $WORKSPACE_ROOT/{settings}. Never combine --profile with --model or --harness. "
+                "Do not edit the shared models file. "+fix_mode.instructions(fix,runner)]
+        elif review_root:
             entry='"$WORKSPACE_ROOT/runner/review-start.sh"' if (review_root/"runner").is_dir() else "./scripts/review-start.sh"
             commands["claude"]+=["--append-system-prompt",
-                "Resolve review models from $WORKSPACE_ROOT/models.json. "
+                f"Resolve review models from $WORKSPACE_ROOT/{settings}. "
                 f"For every plan, review and resume use {entry} with the requested flags and WORKSPACE_ROOT inherited. "
                 "Never combine --profile with --model or --harness. Do not edit the shared models file."]
         if mode=="plan":words.append("plan")
@@ -64,6 +83,7 @@ def start(address,agent, *prompt):
         else:
             prompt=[f"Prepare a {mode} batch. Resolve the request below into an exact list of repository and PR numbers. "
                     "Ask me about any ambiguous repository, period or scope. Show me the list and ask for my confirmation before starting. "
+                    "List any pull request I authored apart: it takes fix mode, which I start with its owner/repo#number alone. "
                     "Do not run or publish anything until I confirm the list. After confirmation use "
                     +command+" separately for each approved PR. Treat this as the target description only: "+json.dumps(query)]
     elif prompt and (agent != "claude" or len(prompt) != 1 or not re.fullmatch(
@@ -73,10 +93,27 @@ def start(address,agent, *prompt):
         from review_chat import start_record,end_record
         sid,record=start_record(root,query if single else None)
         commands[agent]+=["--session-id",sid]
+    before=fix_mode.pending(root,(fix or review)["rounds"]) if fix or review else set()
+    held=fix_mode.hold_box(review["box"]) if review else None
     try:
-        return launch(address,provider,commands[agent]+list(prompt),root,cap,review_root)
+        # A closed pane signals this process: the exit step below still runs, in a process that outlives it.
+        if fix or review:on_hangup()
+        return launch(address,provider,commands[agent]+list(prompt),root,cap,review_root,fix=fix,review=review)
+    except Hangup as e:
+        outlive(e.chat,history/f"exit-{address}.log")
+        return 129
     finally:
+        if fix or review:
+            for s in (signal.SIGHUP,signal.SIGTERM):signal.signal(s,signal.SIG_IGN)
         if link_review:end_record(record)
+        # What the read-only workspace refused the chat: its rounds' catalog record and commit.
+        if fix or review:
+            try:fix_mode.finish_rounds(root,(fix or review)["rounds"],query,before)
+            except (OSError,ValueError,subprocess.CalledProcessError) as e:print(f"Round folder left uncommitted: {e}")
+        # Then the review's box, which only this chat's round folder outlives.
+        if review:
+            try:fix_mode.remove_box(root,review["box"],held)
+            except (OSError,ValueError) as e:print(f"Box left in place: {e}")
 
 
 if __name__=="__main__":

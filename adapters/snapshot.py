@@ -194,7 +194,9 @@ def review(folder, tree, scratch):
     launch = lock.stat().st_mtime if lock.is_file() else 0
     args = folder / "round/args.json"
     updated = args.stat().st_mtime if args.is_file() else 0
+    # Under .worktrees: scratch/<target>/..., or a sandboxed review's box/<target>/scratch/..., read the same.
     parts = folder.relative_to(scratch).parts
+    parts = parts[1:] if parts[0] == "scratch" else parts[1:2] + parts[3:]
     target = parts[0]
     if parts[1:-1] in (("preview",), ("source-only","preview")):
         if active:
@@ -241,8 +243,8 @@ def review(folder, tree, scratch):
 
 def reviews(tree=root, requested=None, *, with_folder=False):
     items = []
-    scratch = tree/".worktrees/scratch"
-    for base in ("*", "*/source-only"):
+    scratch = tree/".worktrees"
+    for base in ("scratch/*", "scratch/*/source-only", "box/*/scratch", "box/*/scratch/source-only"):
         for pattern in (base, base + "/profiles/*/*", base + "/preview/*"):
             for folder in scratch.glob(pattern):
                 try:

@@ -83,6 +83,13 @@ Choose models and effort for **This review** or save **Defaults**.
 A second finder unlocks a third. The third reads both angles once per bundle
 and never judges findings.
 
+A pull request you opened takes fix mode instead: the chat runs the
+workspace’s own-PR loop on the branch’s worktree. Someone else’s pull request
+is reviewed in a box under `.worktrees/box/`, which holds a clone the host
+fetched. When the chat exits or its pane closes, the host commits the round
+folder without pushing it, then deletes the box unless another chat on that
+pull request is still open.
+
 ![New review with three sample finder models](preview.png)
 > Herdr’s **New review** editor with a sample profile. **Full** coverage
 > includes **Docs & Pages**.
@@ -161,13 +168,14 @@ model accounts, speech weights and review history are separate.
 | Standalone | Linux, Python 3 and a signed-in `claude`, `codex` or `vibe` on Herdr’s path |
 | Offline checks | Git, Python 3 and Node.js 24 |
 | Workspace broker | An asynchronous `agent-os session` broker with `libexec/inside/ws-status` and its publishing wrappers |
-| Workspace reviews | Git, Node.js 24, GNU patch and a trusted `~/Projects/agent-workspace` with the `/ws:review` command, `models.json`, `workspace.json`, `skills/scripts` and `tools/paseo-plugin/server/rounds.ts` |
+| Workspace reviews | Git, a signed-in `gh`, Node.js 24, GNU patch and a trusted `~/Projects/agent-workspace` with the `/ws:review` command, `models.json`, `workspace.json`, `skills/scripts` and `tools/paseo-plugin/server/rounds.ts` |
 | Dictation | PipeWire's `pw-record`, a Python environment with NumPy and pywhispercpp, and the Whisper base model |
 
 An empty workspace folder cannot supply the [model resolver](adapters/review_options.py#L40-L45)
 or the [review reader](adapters/round.mjs#L6-L7). The dashboard reads the
-runner’s locks and logs. Managed sessions mount the workspace read-only.
-The runner needs write access to record progress there.
+runner’s locks and logs. Managed sessions mount the workspace read-only. Inside
+it, a review chat writes only its round folder, plus its box for someone
+else’s pull request, or the shared Go caches in fix mode.
 
 ## Costs and data
 

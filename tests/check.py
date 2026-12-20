@@ -8,6 +8,7 @@ import termios
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -203,11 +204,13 @@ esac
 
 
 def check_reviews():
-    # Two independent sessions can review the same target before a log exists.
+    # Two independent sessions can review the same target before a log exists, the second from a
+    # sandboxed review's box.
     with tempfile.TemporaryDirectory() as tmp:
         first, second = (Path(tmp)/name for name in ("first","second"))
-        def start(tree):
-            folder = tree/".worktrees/scratch/example-project-12/profiles/small/head"
+        def start(tree, box=False):
+            folder = tree/(".worktrees/box/example-project-12/scratch" if box else ".worktrees/scratch/example-project-12")
+            folder = folder/"profiles/small/head"
             folder.mkdir(parents=True)
             rd = tree/"projects/example/reviews/12-change/1-aaaaaaa"
             rd.mkdir(parents=True)
@@ -217,7 +220,7 @@ def check_reviews():
             (folder/"judge-args.json").write_text(json.dumps(dict(repo="example/project",round_dir=str(rd))))
             return lock,folder,rd
         a,folder,rd = start(first)
-        b,_,_ = start(second)
+        b,boxed,_ = start(second, box=True)
         with a,b:
             rows = snapshot.latest(snapshot.reviews(first)+snapshot.reviews(second))
             assert len(rows)==2 and rows[0]["run"]!=rows[1]["run"]
@@ -254,7 +257,7 @@ def check_reviews():
         saved = Path(tmp)/"main"/other.relative_to(second)
         saved.parent.mkdir(parents=True)
         other.rename(saved)
-        record=second/".worktrees/scratch/example-project-12/profiles/small/head/judge-args.json"
+        record=boxed/"judge-args.json"
         record.write_text(json.dumps(dict(repo="example/project",round_dir=str(other),sha="a"*40)))
         profile=saved/"review-profile.json"
         with patch.object(snapshot,"root",Path(tmp)/"main"):
@@ -263,6 +266,69 @@ def check_reviews():
             profile.write_text(json.dumps({"head":"a"*40}))
             item,=snapshot.reviews(second)
             assert item["moved"] and item["stage"]=="Needs decision" and not item["active"]
+
+
+def check_review_box():
+    # A review chat's box goes once its last chat ends, following no link the sandbox left in it.
+    import fix_mode
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp).resolve()
+        outside = tmp/"outside"
+        outside.mkdir()
+        (outside/"kept").write_text("kept")
+        box = tmp/".worktrees/box/example-project-12"
+        (box/"scratch/head").mkdir(parents=True)
+        (box/"scratch/link").symlink_to(outside)
+        (box/"scratch/head/f").write_text("x")
+        (box/"scratch/head").chmod(0o500)
+        first, second = fix_mode.hold_box(box), fix_mode.hold_box(box)
+        fix_mode.remove_box(tmp, box, first)
+        assert box.is_dir()
+        fix_mode.remove_box(tmp, box, second)
+        assert not box.exists() and (outside/"kept").read_text() == "kept"
+        for bad in (tmp/"elsewhere", tmp/".worktrees/box/link"):
+            bad.symlink_to(outside) if bad.name == "link" else bad.mkdir()
+            try:
+                fix_mode.remove_box(tmp, bad, os.open(os.devnull, os.O_RDONLY))
+                raise AssertionError(f"{bad} removed")
+            except ValueError:
+                assert bad.exists()
+
+
+def check_hangup():
+    # Herdr closes a pane with SIGHUP, SIGTERM half a second later, then SIGKILL: the chat's exit step
+    # still runs, once the chat has stopped.
+    script = r'''
+import subprocess, sys
+from pathlib import Path
+sys.path[:0] = sys.argv[1:3]
+import launch
+marker = Path(sys.argv[3])
+try:
+    launch.on_hangup()
+    chat = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    print("ready", flush=True)
+    launch.wait_chat(chat, chat.wait)
+except launch.Hangup as e:
+    launch.outlive(e.chat, marker.with_suffix(".log"), grace=1)
+    print("exit step")
+    marker.write_text(f"chat alive: {launch.alive(e.chat.pid)}")
+'''
+    with tempfile.TemporaryDirectory() as tmp:
+        marker = Path(tmp)/"marker"
+        proc = subprocess.Popen([sys.executable, "-IBc", script, str(mods/"workspace-plus/bin"), str(root/"adapters"),
+                                 str(marker)], stdout=subprocess.PIPE, text=True, start_new_session=True)
+        assert proc.stdout.readline() == "ready\n"
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGKILL):
+            proc.send_signal(sig)
+            time.sleep(0.5)
+        proc.wait()
+        deadline = time.monotonic() + 15
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        assert marker.exists(), "no exit step after the hangup"
+        assert marker.read_text() == "chat alive: False", marker.read_text()
+        assert marker.with_suffix(".log").read_text() == "exit step\n"
 
 
 def check_review_source():
@@ -369,6 +435,8 @@ if __name__ == "__main__":
     check_profiles()
     check_background_jobs()
     check_reviews()
+    check_review_box()
+    check_hangup()
     check_review_source()
     check_resize()
     check_recovery()
