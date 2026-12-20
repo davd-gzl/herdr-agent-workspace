@@ -264,13 +264,13 @@
               "id": "agents",
               "type": "block",
               "content": {
-                "mod": "sheet-side",
+                "mod": "workspace-tabs",
                 "props": {
                   "part": "agents"
                 }
               },
               "size": {
-                "px": 150
+                "px": 195
               },
               "min": 74
             },

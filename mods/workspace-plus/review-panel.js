@@ -1,7 +1,7 @@
 import {div} from "gpui-kit";
 import {h_flex,v_flex} from "gpui-base";
 import {checking,run,settings,shared,setShared,terminals} from "herdr";
-import {readRound,show,reviewData,workflow,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices} from "./dialog.js";
+import {modelName,sessionDetails,readRound,show,reviewData,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices} from "./dialog.js";
 import {openProgress,phase,elapsed} from "./progress.js";
 
 const requestKey = "workspace.reviewPanel";
@@ -108,12 +108,9 @@ export class ReviewPanel {
           .hover(s=>s.underline()).on_click(()=>open("Plan"))))
         .child(div().id("close-review").px(7).py(2).rounded(5).text_size(16).text_color(t.muted)
           .cursor_pointer().hover(s=>s.bg(t.hover)).on_click(()=>run("layout.hide",{id:"review-progress"})).child("×")));
-    if(r)root.child(workflow(r,stage=>open("Workflow",{stage}),this,true).px(6).pt(5));
     if(current && this.error)body.child(label(this.error,t.blocked).px(5));
     const location=(data,active)=>{
-      if(active)body.child(line().px(5).py(3)
-        .child(title((data.agent||"Session")+" · "+(data.session||"Unknown")))
-        .child(label("Workers · "+(data.workers||"Unknown"),t.foreground)));
+      if(active)for(const value of sessionDetails(data))body.child(label(value).px(5));
       if(data.worktree)body.child(label("Worktree · "+data.worktree).px(5).py(2));
     };
     if(!r){
@@ -141,7 +138,7 @@ export class ReviewPanel {
       ({report:"Report saved",finished:"Finished",failed:"Failed",stopped:"Stopped",idle:"Idle"}[r.status]??r.status);
     const color=live?t.accent:["failed","stopped","Stopped","Needs decision"].includes(r.status)?t.blocked:r.status==="report"?green:t.muted;
     body.child(reference(ref))
-      .child(line().px(5).child(title(r.title)))
+      .child(line().px(5).child(div().flex_1().min_w(0).font_semibold().line_height("17px").child((r.title||"").replaceAll("\x60",""))))
       .child(label([status,duration(r.span),
         r.recordedUSD?"$"+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":""):""].filter(Boolean).join(" · "),color).px(5).py(2));
     if(r.status==="Needs decision"){
@@ -158,6 +155,7 @@ export class ReviewPanel {
     }
     location(r,live);
     if(r.failure)body.child(label(r.failure,t.blocked).px(5));
+    // The monitor is a vertical workflow. Each row opens that job in the timeline.
     for(const [i,[stage,kinds]] of stageGroups(r).entries()) {
       const jobs=r.stages.filter(s=>kinds.includes(s.kind))
         .sort((a,b)=>Number(b.state==="running")-Number(a.state==="running"));
@@ -165,12 +163,11 @@ export class ReviewPanel {
       for(const [j,s] of jobs.entries()){
         const judge=s.kind==="judge"?judgeInfo(s,r):null;
         const name=judge?judge.scope+(s.state!=="running"&&judge.count!=="—"?" · "+judge.workload:""):taskName(s,r);
-        const subject=judge && live && s.state==="running"?
-          judge.current?"Now "+judge.current:"Current candidate not reported":null;
+        const subject=live && judge?.current?"Now "+judge.current:null;
         const [state,ink]=jobStatus(s.state,t,this.error);
         const running=state==="Running";
-        const recorded=Number.isFinite(s.input_tokens)||Number.isFinite(s.output_tokens);
-        const usage=recorded?tokens(s.input_tokens)+" in · "+tokens(s.output_tokens)+" out":"Tokens unavailable";
+        const usage=s.state==="cached"?"":[["input_tokens","in"],["output_tokens","out"]]
+          .filter(([k])=>Number.isFinite(s[k])).map(([k,name])=>tokens(s[k])+" "+name).join(" · ");
         const info=[s.model,usage].filter(Boolean).join(" · ");
         const task=name&&name.toLowerCase()!==stage.toLowerCase()?name:"";
         body.child(link("job-"+i+"-"+j,()=>open("Workflow",{stage,job:s.label}))
@@ -180,23 +177,20 @@ export class ReviewPanel {
             .child(line().items_start().gap(4)
               .child(div().w(43).flex_none().font_bold().text_color(t.accent).child(j?"":stage))
               .child(div().flex_1().min_w(0).font_semibold().line_height("16px").tooltip([stage,task].filter(Boolean).join(" · ")).child(task))
-              .child(label(this.error&&s.state==="running"?"—":elapsed(s),running?t.accent:t.muted).flex_none()))
+              .child(label(s.state==="cached"||this.error&&s.state==="running"?"":elapsed(s).replace("—",""),running?t.accent:t.muted).flex_none()))
             .when(!!subject,e=>e.child(label(subject,judge.current?t.accent:t.muted).truncate().tooltip(subject)))
-            .child(line().gap(6).tooltip(state+" · "+info)
+            .when(!!info||s.state!=="done",e=>e.child(line().gap(6).tooltip([state,info].filter(Boolean).join(" · "))
               .when(s.state!=="done",e=>e.child(label(state,ink).font_semibold().flex_none()))
-              .child(label(s.model||"—").min_w(0).flex_1().truncate())
-              .child(label(usage,recorded?t.foreground:t.muted).flex_none()))
-            .when(!!judge&&running,e=>e.child(label(judge.workload,t.accent)))
+              .child(label(modelName(s.model)).min_w(0).flex_1().truncate())
+              .when(!!usage,b=>b.child(label(usage,t.foreground).flex_none()))))
+            .when(!!judge&&running&&judge.count!=="—",e=>e.child(label(judge.workload,t.accent)))
             .when(!!s.note,e=>e.child(label(s.note)))));
       }
     }
     body.child(div().h(1).bg(t.border).my(4).flex_none());
-    if(!r.documents)body.child(link("findings",()=>open("Findings")).child(title("Findings · "+r.findings.length)).child(label("›")))
-      .child(label(r.candidates+" candidate "+(r.candidates===1?"file":"files")+" · "+r.verdicts+" verdict "+(r.verdicts===1?"file":"files")).px(5));
-    for(const [i,f] of r.findings.entries())body.child(link("finding-"+i,()=>open("Findings",{finding:f.index}))
-      .child(title("#"+f.index+"  "+f.title)).child(label(f.state.toLowerCase(),f.state==="CONFIRMED"?green:t.muted)));
-    for(const page of r.documents?["Configuration","Artifacts"]:["Bounds","Configuration","Artifacts"])body.child(link(page,()=>open(page))
-      .child(title(page+(page==="Bounds"?" · "+r.bounds.length:""))).child(label("›")));
+    if(r.findings.length)body.child(link("findings",()=>open("Findings")).child(title("Findings · "+r.findings.length)).child(label("›")));
+    for(const page of [...(r.bounds?.length?["Bounds"]:[]),"Configuration","Artifacts"])
+      body.child(link(page,()=>open(page)).child(title(({Bounds:"Coverage",Configuration:"Settings",Artifacts:"Files"})[page])).child(label("›")));
     return root.child(body);
   }
 }

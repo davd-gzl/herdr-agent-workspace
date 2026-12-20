@@ -312,6 +312,7 @@ export function header(meta,t,owner){
       .child(button("ph-d-"+pane,"split-down","Split below","pane.split",{direction:"down",pane}))
       .child(button("ph-z-"+pane,p.zoomed?"unzoom":"zoom",p.zoomed?"Restore panes":"Zoom pane","pane.zoom",{pane}))
       .child(button("ph-x-"+pane,"close","Close pane","pane.close",{pane})));
+  heading.child(action("workspace-chrome/monitor","Show CLI    Ctrl Alt C",toggle));
   heading.child(action("workspace-chrome/search","Search this chat",()=>setShared("workspace.focusChat",{address:p.terminal,search:true,until:Date.now()+1200})));
   return frame.child(heading).child(controls);
 }

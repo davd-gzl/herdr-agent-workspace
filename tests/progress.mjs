@@ -62,6 +62,38 @@ assert.equal(reviewChats([],[])[0].ref,ref);
 assert.deepEqual(reviewChats([{name:ref}],[]),[]);
 assert.deepEqual(reviewChats([],[{id:"new"}]),[]);
 delete state["workspace.sandboxes"];
+{
+  const split=[{tab:"split",terminal:"r",app:"claude-code"},{tab:"split",terminal:"n",app:"codex"}];
+  const kv={"workspace.info.r":{topic:name},"workspace.info.n":{topic:"Measure rendering time"}};
+  const tabs=[{id:"split",name,named:true}];
+  const testApi={panes:()=>split,spaces:()=>[{tabs}],shared:k=>kv[k],setShared:(k,v)=>{kv[k]=v;}};
+  const {reviewEntries,publishReviews}=new Function(...Object.keys(testApi),
+    main.slice(main.indexOf("function reviewChats"),main.indexOf("function chatRound"))+
+    ";return {reviewEntries,publishReviews}")(...Object.values(testApi));
+  const first={name:ref,title:"fix(ui): keep the scroll position",active:true,path:"one"};
+  const second={...first,path:"two"};
+  const list=reviewEntries([first,second,{...first,active:false}],[],[{ref}]);
+  assert.equal(list.length,1);
+  assert.equal(list[0].rounds,2);
+  assert.equal(list[0].path,"one");
+  publishReviews([first],[]);
+  assert.deepEqual(kv["workspace.reviewOwners"],{r:"split"});
+  const tabsJS=read("workspace-tabs/main.js");
+  const label=new Function("shared",tabsJS.slice(tabsJS.indexOf("const clean ="),tabsJS.indexOf("function inkOn"))+
+    ";return label")(testApi.shared);
+  assert.equal(label(tabs[0],split[0]),"#283 keep the scroll position");
+  assert.equal(label({named:false},split[1]),"Measure rendering time");
+  assert.equal(label({named:true,name:"Perf report"},split[1]),"Perf report");
+  assert.equal(label({named:false},{title:"Agent workspace",terminal:"t2",program:{agent:true,name:"Codex"}}),"Codex · t2");
+  delete kv["workspace.info.r"];
+  publishReviews([first],[]);
+  assert.deepEqual(kv["workspace.reviewOwners"],{});
+  split.pop();
+  tabs[0].name="repo#283 · keep the scroll position";
+  publishReviews([first],[]);
+  assert.deepEqual(kv["workspace.reviewOwners"],{r:"split"});
+  assert.equal(label(tabs[0],split[0]),"#283 keep the scroll position");
+}
 const chatRound=new Function("shared","spaces","panes",main.slice(main.indexOf("function chatRound"),main.indexOf("function action(key)"))+";return chatRound")(
   api.shared,()=>[{active:true,tabs:[{id:"chat",active:true}]}],()=>[{tab:"chat",terminal:"t1"}]);
 state["workspace.activeReviews"]=[{name:ref,path:"one"}];
@@ -143,8 +175,8 @@ const widget=()=>{
   }});
   return obj;
 };
-const ui={...api,layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
-  h_flex:widget,v_flex:widget,div:widget,settings:()=>({}),phase};
+const ui={...api,sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
+  h_flex:widget,v_flex:widget,div:widget,svg:widget,settings:()=>({}),phase};
 const Desk=new Function(...Object.keys(ui),load("main").replace("default class","class")+";return Desk")(...Object.values(ui));
 new Desk().reviewRows({},[{...early,title:"fix(core): handle missing values",active:false}],[],widget);
 clicks.get("review-0")();
@@ -171,6 +203,17 @@ const fixture=reviewData({...early,stage:"Design judge ended",active:false,title
   documents:{"plan.md":"**Options:**\n1. **First** Check this.","design-comment.md":"Verdict: COMMENT"},
   steps:[{name:"Plan",state:"done",cost:1},{name:"Design judge",state:"done",cost:2}]});
 assert.equal(fixture.recordedUSD.amount,3);
+{
+  const {displayedColumns,activity,sessionDetails}=new Function("elapsed",dialog+
+    ";return {displayedColumns,activity,sessionDetails}")(elapsed);
+  const reused={state:"cached",cost:8,output_tokens:7,elapsed_ms:42};
+  assert.deepEqual(displayedColumns([reused,{state:"running"}],false),[]);
+  assert.deepEqual(displayedColumns([reused,{input_tokens:0,cost:0}],false).map(c=>c[0]),["input_tokens","cost"]);
+  assert.deepEqual(activity(["start","running","start","running"].map((event,i)=>({event,at:"12:0"+i}))),
+    ["Started 12:00","Retried 12:02","Last heartbeat 12:03"]);
+  assert.deepEqual(sessionDetails({session:"Unknown",workers:"unavailable"}),[]);
+  assert.deepEqual(sessionDetails({session:"Active",workers:0}),["Session · Active","Workers · 0"]);
+}
 assert.deepEqual(stageGroups(fixture).map(([key])=>key),["Plan","Design"]);
 const sheet=Object.assign(Object.create(Full.prototype),{p:{},path:"early/linked",page:"Plan",data:fixture});
 clicks.clear();
@@ -183,7 +226,7 @@ assert.equal(sheet.selected,"Plan");
 clicks.get("node-1")({},cx);
 assert.equal(sheet.file,"design-comment.md");
 assert.equal(sheet.body,"Verdict: COMMENT");
-for(const [i,page] of ["Plan","Workflow","Configuration","Artifacts"].entries()){
+for(const [i,page] of ["Plan","Workflow","Artifacts"].entries()){
   const key=String(i+1);
   sheet.p.screen="detail";
   sheet.key({key,modifiers:{}},{...cx,stop_propagation(){}});
@@ -447,10 +490,55 @@ for(const ai of [true,false]){
   assert.equal(state["workspace.preparePost"],null);
 }
 assert.deepEqual(reviewList({list:[]},[{...early,title:"round 28"}],"#28",0),[]);
+const draftTable=new Function(dialog+";return draftTable")();
+assert.deepEqual(draftTable("| Stage | Count |\n| --- | --- |\n| Draft | [3](data) |"),[["Stage","Count"],["Draft","[3](data)"]]);
+assert.equal(draftTable("| Stage | Count |\n| --- | ---: |\n| Draft | 2 |"),null);
+assert.equal(draftTable("| A | B |\n| --- | --- |\n| escaped \\| pipe | 2 |"),null);
 assert.equal(draftParts("# Unstructured draft"),null);
 const header="# Review: [#1](link)\nEvent: COMMENT\nVerdict: COMMENT. Check this.\nModel: example\nCommit: abc\n";
 assert.deepEqual(draftParts(header+"\n## Body\n\nText"),{verdict:"**COMMENT** Check this.",body:"Text"});
 assert.match(draftParts(header+"Overview: [summary](link)\nRound: 3").body,/\[summary\]\(link\)/);
+{
+  const summary="A student opens one document.\nThe link now expires.";
+  const source="PR: [owner/repo#283](link)\n\n## TL;DR\n\n"+summary+"\n\n## More\nDetails.";
+  const target={repo:"owner/repo",number:283};
+  const read=[],markdown=[];
+  const renderApi={...fullApi,home:()=>"/home/test",
+    TextView:{markdown:(key,body)=>{markdown.push(body);return widget();}},
+    exec:async(_,args)=>{
+      read.push(args);
+      const [path,file]=args;
+      if(path==="early")return {stdout:JSON.stringify({next:"first"})};
+      if(!file)return {stdout:JSON.stringify({...fixture,target,documents:null,files:["../overview.md","comment.md"]})};
+      if(path==="missing"&&file==="../overview.md")return {code:1};
+      return {stdout:JSON.stringify(file==="comment.md"?header+"\n## Body\n\nText":source)};
+    }};
+  const {prSummary,Dialog}=new Function(...Object.keys(renderApi),dialog+
+    ";return {prSummary,Dialog}")(...Object.values(renderApi));
+  const intro=summary.replace("\n"," ");
+  assert.equal(prSummary(source.replace(/\n/g,"\r\n"),{target}),intro);
+  assert.equal(prSummary(source.replace("TL;DR","TLDR"),{target}),intro);
+  assert.equal(prSummary(source,{target:{...target,number:99}}),"");
+  assert.equal(prSummary(source,{target,title:intro}),"");
+  for(const text of ["no summary","## Summary\n\n## More\nText","## Summary\n\n- a list",
+     "## Summary\n\nPick option 1.","## Summary\n\n"+"x".repeat(501)])assert.equal(prSummary(text,{}),"");
+  const view=Object.assign(Object.create(Dialog.prototype),{path:"early",page:"Plan",p:{}});
+  view.data=await view.loadReview();
+  assert.equal(view.data.prSummary,intro);
+  assert.equal(view.preview.file,"comment.md");
+  assert.equal((await view.loadReview()).prSummary,intro);
+  assert.equal(read.filter(args=>args.length===2).length,2);
+  view.detail();
+  assert.equal(markdown.filter(x=>x===intro).length,1);
+  assert.ok(markdown.indexOf(intro)<markdown.indexOf("Check this."));
+  view.path="missing";
+  assert.equal((await view.loadReview()).prSummary,undefined);
+  assert.equal(view.preview.path,"missing");
+  view.autoChat=true;
+  assert.equal((await view.loadReview()).prSummary,undefined);
+  assert.equal(view.preview,null);
+  assert.deepEqual(read.at(-1),["missing"]);
+}
 assert.ok(clicks.has("section-Plan"));
 clicks.clear();
 sheet.data={...fixture,documents:null,findings:[{index:0,title:"Example",judges:[],state:"CONFIRMED"}]};
@@ -467,17 +555,21 @@ sheet.detail();
 assert.ok(copy.includes("Overview")&&copy.includes("1")&&!copy.includes("1  Plan"));
 sheet.data.setup={tables:[{columns:["Stage","Model"],rows:[["Finder","sample-model"]]}]};
 copy.length=0;sheet.detail();
+assert.ok(!copy.includes("Planned assignments"));
+clicks.get("setup")({},cx);
+copy.length=0;sheet.detail();
 assert.ok(copy.includes("Planned assignments")&&copy.includes("sample-model"));
 clicks.get("table-0")({},cx);
 copy.length=0;sheet.detail();
 assert.ok(!copy.includes("sample-model"));
+sheet.select("Plan",cx);sheet.detail();
 clicks.get("verdict-CONFIRMED")({},cx);
 assert.equal(sheet.state,"CONFIRMED");
 assert.equal(sheet.page,"Findings");
 clicks.get("node-0")({},cx);
 copy.length=0;
 sheet.detail();
-assert.ok(copy.includes("Origin")&&copy.includes("Reflect")&&!copy.includes("Reflection"));
+assert.ok(copy.includes("Found during")&&copy.includes("Reflect")&&!copy.includes("Reflection"));
 sheet.wide=true;
 sheet.select("Bounds",cx);
 sheet.data.bounds=[{file:"src/file.js",line:1,guards:"Rule",reports:[{finder:1,settled_by:"Recorded proof"}]}];
@@ -486,13 +578,24 @@ assert.ok(copy.includes("Recorded proof"));
 clicks.get("bound-0")({},cx);copy.length=0;sheet.detail();
 assert.ok(!copy.includes("Recorded proof"));
 sheet.select("Workflow",cx);
+sheet.data.bounds.push({file:"src/todo.js",line:3,guards:"Needs evidence",reports:[{finder:2}]});
+sheet.select("Plan",cx);copy.length=0;sheet.detail();
+assert.ok(copy.includes("1 of 2 bounds lack evidence"));
+clicks.get("coverage")({},cx);
+assert.equal(sheet.page,"Bounds");
+copy.length=0;sheet.detail();
+assert.ok(copy.includes("Needs evidence")&&!copy.includes("file.js:1"));
+assert.ok(sheet.onlyGaps);
+clicks.get("all-bounds")({},cx);
+assert.equal(sheet.onlyGaps,false);
+sheet.select("Workflow",cx);
 sheet.data.stages=[25,undefined,10400].map((n,i)=>({name:"task"+i,kind:"find",state:"done",label:"find:"+i,output_tokens:n}));
 sheet.detail();
 for(const expected of [["task2","task0","task1"],["task0","task2","task1"],["task0","task1","task2"]]){
   clicks.get("sort-output_tokens")({},cx);
   copy.length=0;sheet.detail();
   assert.deepEqual(copy.filter(x=>/^task\d$/.test(x)),expected);
-  assert.ok(copy.includes("10.4k")&&copy.includes("Tokens in"));
+  assert.ok(copy.includes("10.4k")&&!copy.includes("Tokens in"));
 }
 const linkedRound=(name,path)=>({name,path:"tree/t/projects/p/reviews/"+path,worktree:"t",time:5});
 const group=reviewList({list:[]},[linkedRound("org/p#12","12-slug/1-aaa"),linkedRound("org-p-12","12-slug/2-bbb"),linkedRound("org-p-12","12-other/1-ccc")],"#12",0);
@@ -514,6 +617,20 @@ const plan=[
 ].join("\n");
 const parsed=decisionChoices(plan);
 assert.equal(parsed.options[0].notes,"- **Test:** Simulate a timeout.");
+{
+  // The proof and cost share one detail block. Their labels and bodies
+  // stay paired even when the parent switches to a stacked layout.
+  const notes="- **Tested:** Simulate a timeout.\n- **Cost:** A second request.";
+  const markdown=[];
+  const noteApi={...fullApi,TextView:{markdown:(key,value)=>{markdown.push(value);return widget();}}};
+  const optionNotes=new Function(...Object.keys(noteApi),dialog+";return optionNotes")(...Object.values(noteApi));
+  for(const wide of [true,false]){
+    copy.length=markdown.length=0;
+    optionNotes({wide},"choice",notes,{});
+    assert.deepEqual(copy,["Tested","Cost"]);
+    assert.deepEqual(markdown,["Simulate a timeout.","A second request."]);
+  }
+}
 assert.equal(parsed.options[1].effect,"Return the error.");
 assert.ok(parsed.options[0].pick);
 assert.equal(parsed.options[1].preference,"stop early");
@@ -544,6 +661,16 @@ copy.length=0;sheet.detail();
 assert.equal(copy.filter(x=>x==="Design review draft · REQUEST CHANGES").length,1);
 assert.ok(copy.includes("Retry may repeat a write.")&&!copy.includes("Toolchain"));
 assert.ok(copy.includes("Test")&&!copy.includes("Evidence and review settings"));
+const question="Should we retry only reads?";
+const comment=sheet.data.documents["design-comment.md"];
+sheet.data.documents["design-comment.md"]=comment+"\n\n## Body\n\nA retry can repeat a write. "+question+"\n\n- More proof.";
+copy.length=0;sheet.detail();
+assert.equal(copy.filter(x=>x===question).length,1);
+assert.ok(copy.indexOf(question)<copy.indexOf("Retry on failure"));
+sheet.data.documents["design-comment.md"]=comment+"\n\n## Body\n\nA retry can repeat a write. Should we pick option 1?";
+copy.length=0;sheet.detail();
+assert.ok(copy.includes("Check retry safety.")&&!copy.some(x=>x.includes("option 1")));
+sheet.data.documents["design-comment.md"]=comment;
 clicks.get("choices-"+sheet.path+"-1")({},cx);
 copy.length=0;sheet.detail();
 assert.ok(!copy.includes("Test"));
@@ -578,7 +705,7 @@ clicks.get("comment_sample.md")({},cx);
 assert.equal(opened,"comment_sample.md");
 sheet.readFile=openFile;
 const jobStatus=new Function(...Object.keys(fullApi),dialog+";return jobStatus")(...Object.values(fullApi));
-const panelUI={...ui,jobStatus,decisionChoices,reviewData,stageGroups,taskName:()=>"",tokens:n=>String(n),workflow:widget,elapsed:()=>"2m",uiFont:null};
+const panelUI={...ui,modelName:new Function(dialog+";return modelName")(),jobStatus,decisionChoices,reviewData,stageGroups,taskName:()=>"",tokens:n=>String(n),workflow:widget,elapsed:()=>"2m",uiFont:null};
 const Side=new Function(...Object.keys(panelUI),panel+";return ReviewPanel")(...Object.values(panelUI));
 const side=Object.assign(Object.create(Side.prototype),{token:JSON.stringify(state["workspace.reviewPanel"]={run:"linked"}),row:{
   ...early,active:false,stage:"Needs decision",documents:{"plan.md":"**Your call:** which option? Context."},
@@ -611,6 +738,19 @@ copy.length=0;side.render({});
 assert.ok(!copy.includes("Running")&&copy.includes("Unknown"));
 const workflowGraph=new Function(...Object.keys(fullApi),dialog+";return workflow")(...Object.values(fullApi));
 const sample={files:[],stages:["done","running","done","stopped"].map(state=>({state,kind:"find"}))};
+{
+  const stagePlan={tables:[{columns:["Stage"],rows:[["finder"],["reflector"],["verifier"],["drafter"]]}]};
+  const active={...sample,status:"running",setup:stagePlan};
+  let destination;
+  copy.length=0;
+  workflowGraph(active,()=>{},{select:page=>{destination=page;}});
+  assert.equal(copy.filter(word=>word==="Planned").length,3);
+  clicks.get("node-3")({},cx);
+  assert.equal(destination,"Configuration");
+  copy.length=0;
+  workflowGraph({...active,status:"stopped"},()=>{},{});
+  assert.ok(!copy.includes("Planned"));
+}
 copy.length=0;workflowGraph(sample,()=>{},{},true);
 assert.deepEqual(copy,["Find"]);
 copy.length=0;workflowGraph(fixture,()=>{},{},true);

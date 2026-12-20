@@ -18,7 +18,11 @@ With no active local tab, select the start page. Show Claude Code, Codex, Mistra
 
 The tab strip keeps Herdr's working, blocked, done and idle indicators. A status change triggers a transcript refresh. The plus menu starts agents or shells. Pane actions appear on hover. Chat and CLI share a terminal, and the view choice belongs to the tab. A compact edit row opens a readable patch. Click a request's agent to focus the owner. Highlight that agent's requests when its pane gains focus. Group related requests, retain individual choices and keep merges separate.
 
-Open New review with Ctrl+Alt+R. Show the current plan, model and effort controls, review defaults and budget threshold. Enable the third finder only after the second. Preserve the user's workspace model file. Show all recorded findings and their evidence. The workflow and history come from recorded stages.
+Use the same task name in Agents and the tab strip. Keep explicit names. Start review tabs with the PR number. Give each PR one row in Reviews. Its title opens Overview, and its chat icon opens the conversation. Keep review chats out of Agents when the sidebar has room for Reviews. The Reviews heading opens history with Ctrl+Alt+H. Keep historical decisions separate from pending approvals.
+
+Keep one clickable workflow above the review. Show recorded stages and, for an active run, label future assignments from the plan. Assume the reader is new to the PR. Open Overview with the saved explanation of what changes and why it matters. Keep the decision or draft verdict, the findings to check, gaps in recorded evidence and usage in view. Keep verdict and severity distinct. Show the original draft in Files. In Timeline, show per-agent measurements and links to settings. Omit empty columns, keep measured zeros and exclude reused calls from totals. Preserve the difference between missing evidence and evidence against a claim.
+
+Open New review with Ctrl+Alt+R. Show the current plan, model and effort controls, review defaults and budget threshold. Enable the third finder only after the second. Preserve the user's workspace model file. Show all recorded findings and their evidence.
 
 ## Built from
 

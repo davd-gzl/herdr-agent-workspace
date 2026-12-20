@@ -126,9 +126,13 @@ const muted=s=>text(s).text_color(theme().muted);
 const line=()=>h_flex().gap(8).items_center().flex_none();
 const fill=()=>div().min_w(0).flex_1();
 const heading=s=>text(s,14).font_bold().pt(5).pb(2);
+const isKnown=value=>value!=null && String(value).trim()!=="" && !/^(?:unknown|unavailable|—|-)$/i.test(String(value).trim());
 function settingsRow(settings){
-  return line().gap(15).flex_wrap().children(settings.map(({key,value})=>
-    line().gap(5).child(muted(key[0].toUpperCase()+key.slice(1))).child(text(value,12.5).font_semibold())));
+  return line().gap(15).flex_wrap().children(settings.filter(({value})=>isKnown(value)).map(({key,value})=>{
+    const name=typeof value==="boolean"?value?"Yes":"No":/^local-[a-f0-9]{10,}$/i.test(value)?"Custom":
+      key==="second"?modelName(value):value;
+    return line().gap(5).child(muted(key[0].toUpperCase()+key.slice(1))).child(text(name,12.5).font_semibold().tooltip(String(value)));
+  }));
 }
 const scroll=id=>v_flex().id(id).flex_1().min_h(0).gap(6).overflow_y_scrollbar().mode("hover");
 const selectable=(id,click)=>line().id(id).px(9).py(6).rounded(6).cursor_pointer().hover(s=>s.bg(theme().hover)).on_click(click);
@@ -199,7 +203,7 @@ function reading(r,f,owner){
   return list.child(h_flex().justify_center().child(body));
 }
 function appName(name){
-  if(!name||name==="—"||name==="-")return "Unspecified";
+  if(!isKnown(name))return "";
   return ({claude:"Claude Code",vibe:"Mistral Vibe",codex:"Codex"})[name]??name;
 }
 function tabulate(content,table,view,cxKey){
@@ -207,7 +211,7 @@ function tabulate(content,table,view,cxKey){
   const {columns,rows}=table;
   const shown=columns[0]==="Finder"?["Finder","Zones","Files","Code lines","Model","Review effort","Angles"]:
     columns[0]==="Stage"?["Stage","Model","Harness","Effort","Agents"]:columns;
-  const idx=shown.map(k=>columns.indexOf(k)).filter(i=>i>=0);
+  const idx=shown.map(k=>columns.indexOf(k)).filter(i=>i>=0 && rows.some(row=>isKnown(row[i])));
   const render=(values,head=false)=>{
     const row=h_flex().gap(8).px(8).py(4).flex_none().rounded(5).text_size(head?11.5:12.5).when(head,e=>e.bg(t.raised).text_color(t.muted).font_semibold());
     for(const i of idx){
@@ -249,7 +253,7 @@ function tabulate(content,table,view,cxKey){
   });
 }
 function orderedFindings(findings){
-  const rank=f=>f.state==="REFUTED"?2:f.state==="CONFIRMED"?0:1;
+  const rank=f=>f.state==="REFUTED"?2:f.state==="CONFIRMED"?1:0;
   return [...findings].sort((a,b)=>rank(a)-rank(b)||Number(a.index)-Number(b.index));
 }
 function outcomes(r,view){
@@ -275,25 +279,124 @@ function outcomes(r,view){
   return bar;
 }
 
+const hasEvidence=b=>b.reports?.some(x=>[x.settled_by,x.evidence].some(note=>note&&String(note).trim()));
+export function modelName(value){
+  return String(value??"").replace(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/i,(_,family,v,m)=>
+    family[0].toUpperCase()+family.slice(1)+" "+v+"."+m)
+    .replace(/^mistral-large-(\d+)-(\d+)$/i,"Mistral Large $1.$2");
+}
+// Use one complete, attributed paragraph. Never turn a list, code sample
+// or an unexplained option number into the introduction to a review.
+function openingParagraph(markdown,heading){
+  const source=markdown?.replace(/\r\n/g,"\n")??"";
+  const match=heading.exec(source);
+  if(!match)return "";
+  const lines=source.slice(match.index+match[0].length).trimStart().split(/\n\s*\n/)[0];
+  if(/^[ \t]*(?:#|[-*>+]\s|\d+[.)]\s|\x60{3}|~~~|<|\||!\[)/m.test(lines)||/\boption\s+\d/i.test(lines))return "";
+  const paragraph=lines.replace(/\s*\n\s*/g," ").trim();
+  return paragraph.length<=500?paragraph:"";
+}
+function prSummary(markdown,r){
+  const ref=/^PR:\s*\[([^\]]+)#(\d+)\]/mi.exec(markdown);
+  if(ref&&r.target?.repo&&(ref[1].toLowerCase()!==r.target.repo.toLowerCase()||+ref[2]!==+r.target.number))return "";
+  const summary=openingParagraph(markdown,/^##[ \t]+(?:TL;?DR|What changes|Summary)[ \t]*\n/im);
+  return summary===r.title?"":summary;
+}
 function overview(r,content,view){
-  const unresolved=r.findings.filter(f=>["PLAUSIBLE","UNVERIFIED"].includes(f.state));
-  const box=outcomes(r,view);
-  if(unresolved.length){
-    const attention=v_flex().min_w(0).gap(2);
-    for(const f of unresolved)attention.child(dataRow("verify-"+f.index,(_,cx)=>{
-      view.select("Findings",cx);view.item=f.index;
-    }).items_start().child(text("Verify #"+f.index,13).font_bold().text_color(theme().accent))
-      .child(fill().child(paragraph(f.title))).child(muted("›")));
-    if(view.wide)content.child(h_flex().w_full().gap(12).items_start().flex_none()
-      .child(box.w("47%")).child(attention.flex_1().pl(8).border_l(1).border_color(theme().border)));
-    else content.child(box).child(attention.flex_none());
-  }else if(r.findings.length)content.child(box);
+  const t=theme();
+  const saved=view.preview;
+  const draft=saved && draftParts(saved.body);
+  const left=v_flex().min_w(0).gap(3),right=v_flex().min_w(0).gap(4);
+  const summary=r.prSummary;
+  if(summary&&!draft?.verdict.includes(summary)){
+    content.child(h_flex().gap(10).items_start().w_full().flex_none().px(9).py(3)
+      .child(text("PR context",13).line_height("22px").font_bold())
+      .child(fill().child(prose("pr-context",summary,t,view).max_w("100%"))));
+  }
+  if(draft){
+    const decision=/^\*\*([^*]+)\*\*\s*/.exec(draft.verdict);
+    const color=decision?.[1]==="REQUEST CHANGES"?t.blocked:t.accent;
+    content.child(line().bg(t.raised).border_l(3).border_color(color).px(9).py(6)
+      .child(text(decision?"Draft · "+decision[1]:"Draft",13).font_bold().text_color(color))
+      .child(fill().child(prose("summary-verdict",draft.verdict.slice(decision?.[0].length??0),t,view))));
+  }
+  const active=r.stages.filter(s=>s.state==="running");
+  if(active.length && !view.error){
+    left.child(heading("In progress"));
+    for(const [i,s] of active.entries()){
+      const judge=s.kind==="judge"?judgeInfo(s,r):null;
+      left.child(dataRow("active-"+i,(_,cx)=>view.openStage(stageTitle(s.kind),r,cx,s.label))
+        .child(text(stageTitle(s.kind)).font_bold().text_color(t.accent))
+        .child(cell(judge?.current||judge?.scope||taskName(s,r))).child(muted(s.model||"")));
+    }
+  }
+  if(r.findings.length){
+    left.child(heading("Findings")).child(outcomes(r,view));
+    const needs=orderedFindings(r.findings).filter(f=>!["CONFIRMED","REFUTED"].includes(f.state)||
+      (f.state==="CONFIRMED"&&/^(Critical|Warning)$/i.test(f.band)));
+    for(const f of needs.slice(0,4)){
+      const action=f.state==="CONFIRMED"?f.band:"Verify";
+      left.child(dataRow("verify-"+f.index,(_,cx)=>{
+        view.select("Findings",cx);view.item=f.index;
+      }).items_start().child(text(action+" #"+f.index,13).font_bold().text_color(action==="Verify"?t.accent:t.blocked))
+        .child(fill().child(paragraph(f.title))).child(muted("›")));
+    }
+    if(needs.length>4)left.child(selectable("rest",(_,cx)=>view.select("Findings",cx))
+      .child(text("See all findings ›").text_color(t.accent)));
+  }
+  if(r.bounds?.length){
+    const gaps=r.bounds.filter(b=>!hasEvidence(b));
+    const files=[...new Set(gaps.map(b=>b.file?.split("/").pop()).filter(Boolean))];
+    right.child(heading("Coverage"));
+    right.child(dataRow("coverage",(_,cx)=>{view.select("Bounds",cx);view.onlyGaps=!!gaps.length;}).px(0).py(0)
+      .child(fill().child(paragraph(gaps.length?
+        gaps.length+" of "+r.bounds.length+" bounds lack evidence":r.bounds.length+" bounds with evidence").font_semibold()))
+      .child(text("Inspect ›").text_color(t.accent)));
+    if(files.length)right.child(muted(files.slice(0,3).join(" · ")+(files.length>3?" +"+(files.length-3):"")).truncate().tooltip(files.join("\n")));
+  }
+  const calls=r.stages.filter(s=>s.state!=="cached");
+  const reused=r.stages.length-calls.length;
+  const retried=calls.filter(s=>s.attempts>1);
+  const execution=[calls.length?calls.length+(calls.length===1?" agent job":" agent jobs"):"",
+    reused?reused+" reused":"",retried.length?retried.length+" retried":""].filter(Boolean);
+  if(execution.length){
+    right.child(heading("Execution")).child(line().child(cell(execution.join(" · ")))
+      .child(selectable("setup",(_,cx)=>view.select("Configuration",cx)).px(0).py(1)
+        .child(text("Settings ›").text_color(t.accent))));
+  }
+  if(view.wide && (r.bounds?.length||execution.length) && (r.findings.length||active.length))
+    content.child(h_flex().gap(16).items_start().flex_none().child(left.flex_1())
+      .child(right.w("34%").pl(14).border_l(1).border_color(t.border)));
+  else content.child(left.flex_none()).child(right.flex_none());
+  const files=drafts(r);
+  if(files.length){
+    content.child(separator()).child(line().child(heading("Review draft")).child(fill())
+      .when(!!saved,e=>e.child(button("open-draft","Original & actions",(_,cx)=>{
+        view.select("Artifacts",cx);view.readFile(saved.file,cx,r);
+      }))));
+    if(saved){
+      // The original review keeps the generated navigation links and header.
+      const body=draft?.body.replace(/^\[overview\]\([^\n]+\)\n\s*\[GitHub editor\]\([^\n]+\)\n\s*(?=Round: )/,"")??saved.body;
+      content.child(documentView(view,"overview-body",body,t));
+    }
+    else for(const file of files)content.child(selectable("open-"+file,(_,cx)=>{
+      view.select("Artifacts",cx);view.readFile(file,cx,r);
+    }).child(text(file).text_color(t.accent)));
+  }
+  if(!r.findings.length && !files.length && !active.length){
+    if(!r.failure)content.child(paragraph(r.detail||"No verdicts recorded."));
+    if(r.files.includes("report.md"))content.child(selectable("open-report",(_,cx)=>{
+      view.select("Artifacts",cx);view.readFile("report.md",cx,r);
+    }).child(text("Open report ›").text_color(t.accent)));
+    planTables(r,content,view);
+  }
+}
 
+function planTables(r,content,view){
   const c=r.config;
   const setup=r.setup;
   const tables=setup?.tables??[];
-  if(!tables.length&&!r.findings.length){
-    content.child(muted(r.status==="running"?"Waiting for the first verdicts.":"No structured verdicts recorded."));
+  if(!tables.length&&!r.findings.length&&view.page==="Plan"){
     const stages=c.planned.length?c.planned:c.crews.map(x=>({...x,stage:x.kind}));
     if(stages.length)tabulate(content,{columns:["Stage","Model","Harness","Effort","Agents"],rows:stages.map(x=>[x.stage,x.model,x.harness,x.effort,x.count])},view,"saved");
   }
@@ -317,15 +420,26 @@ function overview(r,content,view){
 // Shared rows for the launch configuration and measured assignments.
 function configuration(r,content,view){
   const c=r.config;
+  if(c.settings.length)content.child(settingsRow(c.settings));
+  planTables(r,content,view);
   if(c.words||c.command)content.child(field("Request",c.words||c.command,true));
-  for(const [name,items] of Object.entries({"Planned models":c.planned,"Recorded agents":c.crews,
+  // The launch profile can cover roles missing from the round's assignments.
+  // Only show the extra roles or differing values.
+  const plan=r.setup?.tables?.find(table=>table.columns[0]==="Stage");
+  const planned=c.planned.filter(item=>!plan?.rows.some(row=>
+    String(row[0]).replace(/ x\d+$/,"")===item.stage &&
+    [["Model","model"],["Harness","harness"],["Effort","effort"]].every(([column,k])=>
+      !isKnown(item[k]) || row[plan.columns.indexOf(column)]===item[k])));
+  for(const [name,items] of Object.entries({"Planned models":planned,"Recorded agents":c.crews,
       Bundles:c.bundles,Finders:c.finders,Guarantees:c.guarantees})){
     if(!items.length)continue;
     content.child(separator()).child(heading(name));
     const models=["Recorded agents","Planned models","Finders"].includes(name);
-    const counts=items.some(item=>Number.isFinite(item.count));
+    const has=k=>items.some(item=>isKnown(item.run?.[k]??item[k]));
+    const counts=has("count"),programs=has("harness"),efforts=has("effort");
     if(models)content.child(tableHead().child(cell(name==="Finders"?"Scope":"Role"))
-      .child(cell("Model")).child(cell("App",112,false,"Program that runs the model")).child(cell("Effort",84)).when(counts,e=>e.child(cell("Agents",58,true))));
+      .child(cell("Model")).when(programs,e=>e.child(cell("App",112,false,"Program that runs the model")))
+      .when(efforts,e=>e.child(cell("Effort",84))).when(counts,e=>e.child(cell("Agents",58,true))));
     for(const [i,entry] of items.entries()){
       const item={...entry,...entry.run},key=name+"-"+i;
       const title=item.stage||item.kind||item.bundle||item.id||item.label||String(i+1);
@@ -338,7 +452,8 @@ function configuration(r,content,view){
         cx.notify();
       }):tableRow();
       row.child(cell((fields.length?open?"▾ ":"▸ ":"")+String(title).replaceAll("_"," ")).font_semibold());
-      if(models)row.child(cell(item.model)).child(cell(appName(item.harness),112)).child(cell(item.effort||"Unspecified",84)).when(counts,e=>e.child(cell(item.count,58,true)));
+      if(models)row.child(cell(modelName(item.model),null,false,item.model)).when(programs,e=>e.child(cell(appName(item.harness),112)))
+        .when(efforts,e=>e.child(cell(item.effort||"",84))).when(counts,e=>e.child(cell(item.count??"",58,true)));
       content.child(row);
       if(open&&fields.length){
         const short=[];
@@ -377,10 +492,13 @@ function dataRow(key,click){
 function bounds(r,content,view){
   if(!r.bounds?.length)return content.child(muted("No bounds recorded yet."));
   const t=theme(),wide=view.wide;
+  if(view.onlyGaps)content.child(line().child(heading("Bounds without recorded evidence"))
+    .child(fill()).child(button("all-bounds","Show all",(_,cx)=>{view.onlyGaps=false;cx.notify();})));
   const head=tableHead().child(cell("#",37)).child(cell("Rule"));
   if(wide)head.child(cell("Location",193)).child(cell("Finder",58,true));
   content.child(head);
   for(const [i,b] of r.bounds.entries()){
+    if(view.onlyGaps&&hasEvidence(b))continue;
     const key="bound-"+i,open=!view.foldedRules?.has(key);
     const reports=Array.isArray(b.reports)?b.reports:[];
     const rule=b.guards||b.statement||JSON.stringify(b);
@@ -433,7 +551,7 @@ function overviewHeader(r,content){
     return {label,count,n:measured.length};
   });
   const reported=totals.some(x=>x.n);
-  const settings=r.config.settings;
+  const settings=r.config.settings.filter(({value})=>isKnown(value));
   if(!settings.length&&!reported)return;
   const row=line().w_full().py(3).flex_wrap().justify_between();
   if(settings.length)row.child(settingsRow(settings));
@@ -441,7 +559,7 @@ function overviewHeader(r,content){
     const complete=jobs.filter(s=>tokenColumns.every(([key])=>Number.isFinite(s[key]))).length;
     const coverage=complete===jobs.length?"":totals.some(x=>x.n!==complete)?" (partial)":" · "+complete+"/"+jobs.length+" jobs";
     const usage=line().gap(12).flex_wrap().child(muted("Tokens"+coverage));
-    for(const {label,count,n} of totals){
+    for(const {label,count,n} of totals.filter(x=>x.n)){
       usage.child(line().gap(4).child(muted(label)).child(text(tokens(count),13).font_bold())
         .tooltip(tokenTip(label,count)+" · "+n+" of "+jobs.length+" jobs reported · excludes reused results"));
     }
@@ -470,7 +588,7 @@ export function stageGroups(r) {
 
 export function taskName(s,r){
   if(stageTitle(s.kind)==="Find"){
-    const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label.split("@")[0]);
+    const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label?.split("@")[0]);
     if(finder?.bundle)return [finder.bundle,s.files?.length?s.files.length+(s.files.length===1?" file":" files"):""].filter(Boolean).join(" · ");
   }
   const name=s.name??"";
@@ -572,6 +690,18 @@ function codeHtml(value){
 }
 // Give explicit Markdown lead-ins their own line. Preserve links, code spans,
 // continuation lines and nested lists in the native Markdown renderer.
+// Use the same table geometry as Timeline for simple draft tables. Leave
+// escaped pipes, inline code with pipes and alignment rules to Markdown.
+function draftTable(md){
+  if(!md.startsWith("|") || md.includes("\\|") || /\x60[^\x60\n]*\|[^\x60\n]*\x60/.test(md))return null;
+  const rows=md.trim().split("\n");
+  if(rows.length<3 || rows.length>42 || !rows.every(row=>/^\|.*\|\s*$/.test(row)))return null;
+  const cells=rows.map(row=>row.trim().slice(1,-1).split("|").map(s=>s.trim()));
+  const size=cells[0].length;
+  if(size<2 || size>5 || !cells.every(row=>row.length===size) ||
+     !cells[1].every(s=>/^-{3,}$/.test(s)) || !cells[0].every(s=>/^[\w #/%().-]+$/.test(s)))return null;
+  return [cells[0],...cells.slice(2)];
+}
 function prose(key,md,t,view){
   const rich=(suffix,s)=>{
     const links=new Map();
@@ -582,7 +712,7 @@ function prose(key,md,t,view){
       return "["+span.slice(1,-1)+"]("+url+")";
     });
     const block=TextView.markdown(key+suffix,linked).selectable(true)
-      .text_size(14).line_height("22px").text_color(t.foreground);
+      .text_size(s.startsWith("|")?13:14).line_height("22px").text_color(t.foreground);
     if(links.size)block.on_link_click((url,cx)=>{
       const ref=links.get(url);
       if(ref)openLocation(view,ref,cx);
@@ -590,7 +720,23 @@ function prose(key,md,t,view){
     return block;
   };
 
-  const group=v_flex().w_full().max_w(md.startsWith("|")?1120:860).min_w(0).gap(10).flex_none();
+  const group=v_flex().w_full().max_w(md.startsWith("|")?1300:860).min_w(0).gap(10).flex_none();
+  const table=view?.wide&&draftTable(md);
+  if(table){
+    const widths=table[0].map((_,i)=>Math.max(...table.map(row=>row[i].replace(/\[([^\]]+)\]\([^)]+\)/g,"$1").length)));
+    const longest=Math.max(...widths);
+    for(const [i,row] of table.entries()){
+      const band=(i?tableRow():tableHead()).items_start().w_full();
+      for(const [j,value] of row.entries()){
+        const fixed=widths[j]<24&&widths[j]<longest;
+        const slot=fixed?div().w(Math.max(40,widths[j]*8+16)).flex_none():fill();
+        band.child(slot.child(i?rich("-r"+i+"c"+j,value).text_size(13).line_height("19px"):paragraph(value).font_bold()));
+      }
+      if(i>1)group.child(separator());
+      group.child(band);
+    }
+    return group.gap(0);
+  }
   const parts=md.split(/\n(?=(?:[-+*]|\d+\.)\s+\*\*)/);
   for(const [i,part] of parts.entries()){
     const lead=/^(?:(-|\*|\+|\d+\.)\s+)?\*\*([^*\n]+)\*\*[ \t]*/.exec(part);
@@ -648,7 +794,7 @@ function draftFile(name){
 
 // Keep the source untouched for posting. Only fold known review headers.
 function draftParts(value){
-  const match=/^# Review: [^\n]+\nEvent: [^\n]+\nVerdict: ([^\n]+)\nModel: [^\n]+\nCommit: [^\n]+\n/.exec(value);
+  const match=/^# Review: [^\n]+\n(?:Status: [^\n]+\n)?Event: [^\n]+\nVerdict: ([^\n]+)\nModel: [^\n]+\nCommit: [^\n]+\n/.exec(value);
   if(!match)return null;
   const body=value.slice(match[0].length).trimStart().replace(/^## Body\s*\n/,"")
     .replace(/^Overview: (.+)\n/,"$1\n\n")
@@ -660,22 +806,38 @@ function drafts(r) {
   return r.files.filter(f=>/^(?:comment|draft)(?:[_.-].*)?\.md$/i.test(f));
 }
 
-const sections=["Plan","Workflow","Bounds","Findings","Configuration","Artifacts"];
+const sections=["Plan","Workflow","Findings","Bounds","Artifacts"];
+const pageLabels={Plan:"Overview",Workflow:"Timeline",Bounds:"Coverage",Artifacts:"Files"};
 // Keep a plan's proof beside its claim. Unstructured Markdown stays readable.
 function planRows(md){
   const parts=md.trim().split(/\n(?=[*+-] )/).map(row=>/^[*+-] \*\*([^*\n]+)\*\*\s+([\s\S]+)$/.exec(row));
   return parts.every(Boolean)?parts.map(([,label,body])=>({label:label.replace(/:$/,""),body})):null;
 }
 
-function planFacts(view,box,key,md,t){
+function planFacts(view,box,key,md,t,notes=false){
   const rows=planRows(md);
   if(!rows)return box.child(documentView(view,key,md,t));
+  const inline=notes||view.wide;
   for(const [i,{label,body}] of rows.entries()){
-    const row=(view.wide?h_flex().gap(10).items_start():v_flex().gap(1)).w_full().flex_none().px(7).py(2);
-    row.child(div().when(view.wide,e=>e.w(key.endsWith("-proof")?289:175).flex_none()).when(key.endsWith("-proof"),e=>e.pl(27)).child(paragraph(label).font_semibold()));
+    const row=(inline?h_flex().gap(10).items_start():v_flex().gap(1)).w_full().flex_none();
+    if(notes){
+      row.py(1).child(div().min_w(52).max_w(140).flex_none().text_size(13)
+        .line_height("22px").font_semibold().child(label));
+    }else{
+      row.px(7).py(2).child(div().when(inline,e=>e.w(175).flex_none()).child(paragraph(label).font_semibold()));
+    }
     const value=prose(key+"-"+i,body,t,view);
-    box.child(row.child(view.wide?fill().child(value):value));
+    if(notes)value.max_w("100%");
+    box.child(row.child(inline?fill().child(value):value));
   }
+}
+
+// Notes describe the entire approach. Keep each label beside its own text
+// instead of aligning it to an unrelated column in the comparison table.
+function optionNotes(view,key,md,t){
+  const notes=v_flex().w_full().min_w(0).border_l(2).border_color(t.border).pl(10);
+  planFacts(view,notes,key+"-proof",md,t,true);
+  return div().w_full().flex_none().pl(34).pr(7).py(2).child(notes);
 }
 
 function planDisclosure(view,key,label,t){
@@ -736,7 +898,11 @@ export function decisionChoices(value){
 // Planning and design run before the main log exists. Use the same review
 // surface without advertising empty sections or unrecorded work.
 function visibleSections(r){
-  return r?.documents?sections.filter(name=>name!=="Bounds"&&name!=="Findings"):sections;
+  return sections.filter(name=>{
+    if(name==="Bounds")return !!r?.bounds?.length;
+    if(name==="Findings")return !r?.documents && (!!r?.findings?.length || r?.status==="running");
+    return true;
+  });
 }
 export function reviewData(r){
   if(!r.documents)return r;
@@ -801,10 +967,28 @@ function reviewList(stats,runs,query,days,now=Date.now(),jobs=[]){
   }
   return [...rows.values()].sort((a,b)=>Number(!!b.active)-Number(!!a.active)||b.updated-a.updated);
 }
+export function sessionDetails(data){
+  return [isKnown(data.session)?(isKnown(data.agent)?data.agent:"Session")+" · "+data.session:"",
+    isKnown(data.workers)?"Workers · "+data.workers:""].filter(Boolean);
+}
+function displayedColumns(stages,compact){
+  const measured=stages.filter(s=>s.state!=="cached");
+  return [...(compact?[]:tokenColumns),["cost","Cost",54],["elapsed_ms","Elapsed",68]].filter(([field])=>
+    measured.some(s=>field==="elapsed_ms"?elapsed(s)!=="—":Number.isFinite(s[field])));
+}
+function activity(events){
+  const labels={done:"Finished",offline:"Offline",cached:"Reused",died:"Stopped",running:"Last heartbeat"};
+  let started=false;
+  return events.filter(e=>e.event!=="running"||e===events.at(-1)).map(e=>{
+    let label=labels[e.event]||e.event;
+    if(e.event==="start"){label=started?"Retried":"Started";started=true;}
+    return [label,e.at].filter(Boolean).join(" ");
+  });
+}
 export function jobStatus(state,t,stale=false){
   if(state==="running")return stale?["Unknown",t.muted]:["Running",t.accent];
   if(state==="done")return ["Done",green()];
-  if(state==="cached")return ["Cached",green()];
+  if(state==="cached")return ["Reused",t.muted];
   if(state==="died"||state==="failed")return ["Failed",t.blocked];
   if(state==="stopped")return ["Stopped",t.blocked];
   return [state||"Unknown",t.muted];
@@ -815,6 +999,18 @@ export function workflow(r,open,view,compact=false) {
   const graph=v_flex().gap(3).flex_none();
   let row;
   const parts=stageGroups(r);
+  // Show only future jobs explicitly assigned by an active round. A model
+  // default alone does not tell us a job is scheduled.
+  if((r.status==="running"||r.active)&&!view?.error){
+    const plan=r.setup?.tables?.find(table=>table.columns[0]==="Stage");
+    const sequence=["Plan","Design","Find","Reflect","Judge","Draft"];
+    const last=Math.max(-1,...parts.map(([title])=>sequence.indexOf(title)));
+    const scheduled=new Set((plan?.rows??[]).map(([role])=>{
+      const kind=String(role).toLowerCase().replace(/ x\d+$/,"");
+      return kind==="verifier"?"Judge":stageTitle(kind);
+    }));
+    for(const title of sequence.slice(last+1))if(scheduled.has(title))parts.push([title,[]]);
+  }
   for (const [i,[title,kinds]] of parts.entries()) {
     const stages=r.stages.filter(s=>kinds.includes(s.kind));
     const count=stages.filter(s=>["done","cached"].includes(s.state)).length;
@@ -824,23 +1020,24 @@ export function workflow(r,open,view,compact=false) {
     const active=view?.filter?.title===title || (title==="Design" && view?.file==="design-comment.md");
     const live=stages.filter(s=>s.state==="running").length;
     const stale=!!live && !!view?.error;
-    const color=stale?t.muted:live?t.accent:failed||stopped?t.blocked:count===stages.length?green():t.muted;
-    const complete=count===stages.length;
+    const planned=!kinds.length;
+    const color=stale||planned?t.muted:live?t.accent:failed||stopped?t.blocked:count===stages.length?green():t.muted;
+    const complete=!planned&&count===stages.length;
     const progress=[[live,stale?"unknown":"running"],[count,"finished"],[stopped,"stopped"],[failed,"failed"]]
       .filter(([n])=>n).map(([n,state])=>n+" "+state);
     const time=stages.length===1&&!live&&!cached?elapsed(stages[0]):null;
-    const detail=title==="Design"&&r.files.includes("design-comment.md")?"Draft saved":
-      cached===stages.length?"Cached":stages.length>1?stages.length+" jobs":time&&time!=="—"?time:"";
-    const summary=[title,progress.join(" · ")||"No result",detail].filter(Boolean).join(" · ");
+    const detail=planned?"Planned":cached===stages.length?"Reused":stages.length>1?stages.length+" jobs":time&&time!=="—"?time:"";
+    const summary=[title,planned?"":progress.join(" · ")||"No result",detail].filter(Boolean).join(" · ");
     if(!i||compact&&parts.length>4&&i%3===0){
       if(row)graph.child(row);
-      row=h_flex().gap(compact?3:5).flex_none();
+      row=h_flex().items_center().gap(compact?3:6).flex_none().when(!compact,e=>e.flex_wrap());
     }else if(!compact)row.child(text("→").text_color(t.dim));
-    const inline=compact||view?.wide&&parts.length<=5;
-    const extra=complete?detail:progress.join(" · ");
-    row.child((inline?h_flex().items_center():v_flex()).id("node-"+i).flex_1().min_w(0).gap(inline?7:1).px(compact?4:8).py(4).rounded(5)
-      .bg(active||live&&!stale?t.selected:t.raised).border_b(2).border_color(active?t.accent:t.raised).cursor_pointer().hover(s=>s.bg(t.hover))
-      .tooltip(summary).accessibility_label(summary).on_click((_,cx)=>open(title,cx))
+    const extra=planned?detail:complete?(view?.page==="Workflow"?"":detail):progress.join(" · ");
+    const highlight=active||(live&&!stale);
+    row.child(line().id("node-"+i).min_w(0).gap(6).px(compact?4:7).py(4).rounded(5)
+      .when(compact,e=>e.flex_1()).when(highlight,e=>e.bg(t.selected))
+      .cursor_pointer().hover(s=>s.bg(t.hover))
+      .tooltip(summary).accessibility_label(summary).on_click((_,cx)=>planned?view.select("Configuration",cx):open(title,cx))
       .child(line().gap(compact?3:6)
         .child(complete?text("✓",13).font_bold().text_color(color):div().size(6).rounded_full().bg(color))
         .child(text(title,compact?11.5:13).font_bold().text_color(active?t.accent:t.foreground)))
@@ -882,6 +1079,7 @@ export class Dialog {
       this.input.focus();
     }
     if (p.screen==="archive"){
+      this.historyGroup=this.query.toLowerCase();
       this.days=0;this.loadStats(cx);
       cx.timer.every(4000,cx=>{if(!this.busy)this.loadStats(cx,true);});
     }
@@ -890,7 +1088,7 @@ export class Dialog {
         this.path=p.path??(await readRound())[0]?.path;
         if (!this.path) throw Error("No local review logs yet.");
         const review=await this.loadReview();
-        if(!visibleSections(review).includes(this.page))this.page="Plan";
+        if(this.page!=="Configuration"&&!visibleSections(review).includes(this.page))this.page="Plan";
         if(p.page==="Design comment")this.openStage("Design",review,cx);
         else if(p.stage)this.openStage(p.stage,review,cx,p.job);
         if(p.finding!=null)this.item=p.finding;
@@ -1051,7 +1249,7 @@ export class Dialog {
         const expanded=this.historyGroup===key;
         const group=v_flex().flex_none().gap(1);
         for(const [i,r] of (expanded?rounds:rounds.slice(0,1)).entries()){
-          const label=r.round||r.worktree||r.path;
+          const label=r.round?String(r.round).replace(/^(\d+)(?:-.*)?$/,"Round $1"):r.worktree||r.path;
           const short=r.id.split("/").pop();
           const status=({report:"Report saved",stopped:"Stopped",finished:"Finished",failed:"Failed",running:"Running"})[r.status]||r.status;
           const row=tableRow().py(0);
@@ -1059,7 +1257,7 @@ export class Dialog {
             .text_color(t.accent).hover(e=>e.bg(t.hover)).tooltip((expanded?"Collapse":"Show")+" "+rounds.length+" matching rounds")
             .on_click((_,cx)=>{this.historyGroup=expanded?null:key;cx.notify();})
             .child(text(expanded?"▾":"▸")).child(text(rounds.length)));
-          else row.child(cell(i||r.job&&!r.round?"":1,52).text_color(t.muted));
+          else row.child(cell("",52));
           const editable=r.job&&r.job.reason!=="held"&&["ready","failed","decision"].includes(r.job.state);
           const open=()=>editable?show("new",null,"Plan",{job:r.job,historyOverlay:this.p.overlay}):
             r.job&&!r.job.round&&!r.job.plan?.round?null:show("detail",r.path,"Plan",{historyOverlay:this.p.overlay});
@@ -1120,32 +1318,26 @@ export class Dialog {
         .child(muted(label).w(98)).child(fill().child(paragraph(value).text_size(12).line_height("17px"))));
     };
     const judge=s.kind==="judge"?judgeInfo(s,r):null;
-    if(judge?.source)add("Origin",[judge.source]);
+    if(judge?.source)add("Found during",[judge.source]);
     if(judge?.role && judge.role!=="Judge")add("Pass",[judge.role]);
-    if(judge?.focus && !["other","second","settle","more"].includes(judge.focus))add("Focus",[judge.focus]);
+    if(judge?.focus && !["other","second","settle","more"].includes(judge.focus))add("Focus",[judge.focus.replaceAll("+"," · ")]);
 
-    add("Run",[s.harness,s.attempts>1?s.attempts+" attempts":null]);
-    if(s.label&&s.label!==s.kind)add("Job",[s.label]);
-    const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label.split("@")[0]);
+    const history=activity(s.events??[]);
+    add("Run",[appName(s.harness),s.attempts>1&&s.attempts!==(s.events??[]).filter(e=>e.event==="start").length?s.attempts+" attempts":null]);
+
+    const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label?.split("@")[0]);
     const files=[...(s.files??[])];
     if(finder){
       add("Scope",[finder.bundle,...finder.angles]);
       const ids=[...finder.owns,...finder.checks];
       for(const g of r.config.guarantees.filter(g=>ids.includes(g.id)))add(g.id,[g.statement]);
     }
-    if(files.length)add("Files",[files.join("\n")]);
-    const usage=tokenColumns.filter(([k])=>Number.isFinite(s[k]))
-      .map(([k,name])=>s[k].toLocaleString()+" "+name);
-    add("Tokens",usage);
-    const events=s.events??[];
-    const beats=events.filter(e=>e.event==="running");
-    const names={start:"Started",done:"Finished",offline:"Offline",cached:"Cached",died:"Stopped"};
-    add("Activity (UTC)",events.filter(e=>e.event!=="running" || e===beats.at(-1))
-      .map(e=>e.at+"  "+(names[e.event]??"Last heartbeat")));
+    if(files.length && !(files.length===1&&files[0]===judge?.scope))add("Files",[files.join("\n")]);
+    add("Activity (UTC)",history);
     if(s.note)add("Note",[s.note]);
     if(!judge)return box;
-    if(!this.error && s.state==="running")add("Current",[judge.current?"#"+s.current.index+" · "+[s.current.file,s.current.line].filter(Boolean).join(":"):"Not reported"]);
-    if(s.completed?.length && s.state==="running")add("Completed",[s.completed.map(n=>"#"+n).join(", ")]);
+    if(s.completed?.length && s.state==="running"&&!judge.linked.length)
+      add("Judged IDs",[s.completed.map(n=>"#"+n).join(", ")]);
     if(judge.linked.length){
       const totals=new Map();
       for(const {verdict} of judge.linked){
@@ -1155,7 +1347,6 @@ export class Dialog {
       box.child(line().pt(2).child(muted("Verdicts").w(96))
         .children([...totals].map(([state,n])=>text(n+" "+state).font_medium().text_color(state==="confirmed"?green():t.muted))));
     }
-    if(judge.assigned==null)add("Assigned",["No batch size recorded."]);
     const location=(file,n)=>[file?.split("/").pop(),n].filter(Boolean).join(":");
     for(const {f,verdict} of judge.linked){
       const state=verdict.state||"Unverified";
@@ -1192,7 +1383,7 @@ export class Dialog {
   }
 
   timeline(s,r,t){
-    if(!Number.isFinite(s.from)||!Number.isFinite(s.to))return muted("—").w(112).tooltip("No start time recorded");
+    if(!Number.isFinite(s.from)||!Number.isFinite(s.to))return cell("",112);
     const track=div().w(112).h(6).flex_none().rounded(3).relative();
     const scale=112/Math.max(1,r.span);
     const left=Math.min(109,Math.max(0,Math.round(s.from*scale)));
@@ -1202,15 +1393,36 @@ export class Dialog {
       .child(div().absolute().left(left).top(0).w(width).h(6).rounded(3).bg(color));
   }
 
+  async readPreview(review,file,previous){
+    if(!file||this.autoChat)return null;
+    const path=this.path;
+    if(previous?.path===path&&previous.file===file&&(file==="../overview.md"||previous.updated===review.updated)&&
+      (this.page!=="Plan"||Date.now()-previous.readAt<30000))return previous;
+    try{
+      const body=await readRound(path,file);
+      if(typeof body==="string"&&body.trim())return {path,file,body,updated:review.updated,readAt:Date.now()};
+    }catch{}
+    return null;
+  }
   async loadReview(){
-    const result=await readRound(this.path);
-    if(!result.next)return reviewData(result);
-    const full=await readRound(result.next);
-    closeSource(this);
-    this.path=result.next;
-    this.filter=null;this.selected=null;
-    if(this.page==="Design comment")this.page="Plan";
-    return full;
+    let result=await readRound(this.path);
+    if(result.next){
+      const path=result.next;
+      result=await readRound(path);
+      closeSource(this);
+      this.path=path;
+      this.filter=null;this.selected=null;
+      if(this.page==="Design comment")this.page="Plan";
+    }
+    const review=reviewData(result);
+    const files=drafts(review);
+    const overviewFile=!review.documents&&review.files.find(name=>name==="../overview.md");
+    [this.preview,this.intro]=await Promise.all([
+      this.readPreview(review,files.length===1?files[0]:null,this.preview),
+      this.readPreview(review,overviewFile,this.intro)
+    ]);
+    if(this.intro)review.prSummary=prSummary(this.intro.body,review);
+    return review;
   }
   launchChat(info){
     const r=this.data;
@@ -1341,31 +1553,43 @@ export class Dialog {
     let value=r.status==="Needs decision"?
       plan?.replace(/^\*\*Design: [^*\n]*on hold until you decide\.\*\*\s*/i,""):plan;
 
+    const choice=r.status==="Needs decision"&&decisionChoices(value);
     const comment=r.documents["design-comment.md"];
+    let asked;
     if(comment){
       const verdict=/^Verdict:\s*(.+)$/mi.exec(comment)?.[1];
       const decision=/^(REQUEST CHANGES|APPROVE|COMMENT)\b[,.: ]*/i.exec(verdict||"");
       const ink=decision?.[1].toUpperCase()==="REQUEST CHANGES"?t.blocked:decision?.[1].toUpperCase()==="APPROVE"?green():t.accent;
-      content.child(line().bg(t.raised).px(9).py(7)
-        .border_l(3).border_color(ink)
-        .child(text(decision?"Design review draft · "+decision[1]:"Design review draft",13).font_bold().text_color(ink))
-        .child(fill().child(paragraph((decision?verdict.slice(decision[0].length):verdict)||"Comment ready"))));
+      const opening=r.status==="Needs decision"&&openingParagraph(comment,/^##[ \t]+Body[ \t]*\n/im);
+      const reason=(decision?verdict.slice(decision[0].length):verdict)||"Comment ready";
+      const title=decision?"Design review draft · "+decision[1]:"Design review draft";
+      // Read the decision in context. The complete original stays in Files.
+      const ask=opening&&/^(.+[.!]) ([^*?!.]+\?)$/.exec(opening);
+      const draft=(ask?v_flex().gap(2).w_full().flex_none():line()).bg(t.raised).px(9).py(5)
+        .border_l(3).border_color(ink).child(text(title,13).font_bold().text_color(ink)
+          .when(!!ask,e=>e.tooltip(reason)));
+      if(ask){
+        asked=ask[2];
+        draft.child(prose("design-context",ask[1],t,this).max_w("100%"))
+          .child(prose("design-question","**"+asked+"**",t,this).max_w("100%"));
+      }else draft.child(fill().child(paragraph(reason)));
+      content.child(draft);
     }
-    const choice=r.status==="Needs decision"&&decisionChoices(value);
     if(choice){
       const {options,question,context,rest,heading,facts}=choice;
       const actions=options.some(o=>o.action);
+      const approachWidth=285,actionWidth=205;
       const id="choices-"+this.path;
       if(this.wide)content.child(tableHead().gap(14)
-        .child(cell("Approach",285)).child(cell("Effect"))
-        .when(actions,e=>e.child(cell("Next step",205))));
+        .child(cell("Approach",approachWidth)).child(cell("Effect"))
+        .when(actions,e=>e.child(cell("Next step",actionWidth))));
       for(const o of options){
         const key=id+"-"+o.id;
         const label=v_flex().flex_1().min_w(0).gap(2)
           .child(o.title.includes("\x60")?prose(key+"-title","**"+o.title+"**",t):paragraph(o.title).font_bold().text_size(14))
           .when(o.pick,e=>e.child(text("Planner’s pick",12).font_semibold().text_color(t.accent)))
           .when(o.preference,e=>e.child(paragraph("Your note · "+o.preference).text_size(12).font_semibold().text_color(t.accent)));
-        const name=h_flex().gap(8).items_start().when(this.wide,e=>e.w(285).flex_none())
+        const name=h_flex().gap(8).items_start().when(this.wide,e=>e.w(approachWidth).flex_none())
           .child(text(o.id,13).w(19).font_bold().text_color(t.muted)).child(label)
           .when(!!o.notes,e=>e.id(key).cursor_pointer().tooltip(this.closedDetails?.has(key)?"Show evidence":"Hide evidence")
             .on_click((_,cx)=>{
@@ -1379,15 +1603,16 @@ export class Dialog {
           const effect=prose(key,o.effect,t,this);
           row.child(this.wide?fill().child(effect):effect);
         }
-        if(o.action)row.child(div().when(this.wide,e=>e.w(205).flex_none())
-          .child(paragraph(o.action).font_semibold()));
+        // Keep the effect in its column even when this approach has no action.
+        if(o.action||(this.wide&&actions))row.child(div().when(this.wide,e=>e.w(actionWidth).flex_none())
+          .when(!!o.action,e=>e.child(paragraph(o.action).font_semibold())));
         if(o!==options[0])content.child(separator());
         content.child(row);
-        if(o.notes&&!this.closedDetails?.has(key))planFacts(this,content,key+"-proof",o.notes,t);
+        if(o.notes&&!this.closedDetails?.has(key))content.child(optionNotes(this,key,o.notes,t));
       }
-      if(!actions)content.child(paragraph(question).font_semibold());
+      if(!actions&&question!==asked)content.child(paragraph(question).font_semibold());
       if(facts){
-        content.child(separator()).child(tableHead().child(cell(heading)));
+        content.child(separator()).child(tableHead().child(fill().child(paragraph(heading).font_bold())));
         for(const [i,fact] of facts.entries()){
           const key=id+"-fact-"+i;
           const row=(this.wide?h_flex().gap(14).items_start():v_flex().gap(2)).w_full().flex_none().py(1);
@@ -1421,17 +1646,25 @@ export class Dialog {
     if(!r) return muted(this.error?"":"Reading review…");
     if(this.conversation)return this.chatView(r,t);
     this.wide=this.widePanel&&!this.source;
+    const section=this.page==="Configuration"?"Workflow":this.page;
     const panel=v_flex().id("review-details").flex_1().min_h(0).gap(4)
       .on_size_change(({width},cx)=>{
-        const wide=width/(settings().zoom||1)>=905;
-        if(wide!==this.widePanel){this.widePanel=wide;cx.notify();}
+        const logical=width/(settings().zoom||1);
+        const wide=logical>=880,compact=logical<740;
+        const timelineWide=logical>=1020;
+        if(wide!==this.widePanel||compact!==this.compact||timelineWide!==this.timelineWide){
+          this.widePanel=wide;this.compact=compact;this.timelineWide=timelineWide;cx.notify();
+        }
       })
-      .child(line().child(text(r.target?r.target.repo+"#"+r.target.number:r.project,14).text_color(t.accent)
+      .child(line().flex_wrap().child(text(r.target?r.target.repo+"#"+r.target.number:r.project,14).text_color(t.accent)
           .when(!!r.target,e=>e.id("open-pr").cursor_pointer().hover(s=>s.underline())
             .on_click((_,cx)=>cx.open_url("https://github.com/"+r.target.repo+"/pull/"+r.target.number))))
-        .when(!!r.round,e=>e.child(muted(r.round))).child(fill())
+        .when(!!r.round,e=>e.child(muted(String(r.round).replace(/^(\d+)(?:-.*)?$/,"Round $1")+" ▾")
+          .id("round-history").cursor_pointer().hover(s=>s.text_color(t.accent)).tooltip("Review history · "+r.round)
+          .on_click(()=>show("archive",r.target?r.target.repo+"#"+r.target.number:r.project))))
+        .child(fill())
         .when(!!r.recordedUSD,e=>e.child(muted("$"+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":" recorded")).tooltip(r.recordedUSD.priced+" of "+r.recordedUSD.total+" calls reported cost · excludes cached calls")))
-        .child(text(r.status==="Needs decision"?"On hold for your decision":r.status==="report"?"Report saved":r.status,13)
+        .child(text(r.status==="Needs decision"&&r.files.includes("design-comment.md")?"Design decision needed":r.status==="report"?"Report saved":r.status,13)
         .font_bold().text_color(["Needs decision","failed","stopped"].includes(r.status)?t.blocked:
           r.active||r.status==="running"?t.accent:r.status==="report"?green():t.foreground)
         .tooltip(r.detail||r.status))
@@ -1442,41 +1675,50 @@ export class Dialog {
         h_flex().id("section-"+name).h(29).items_center().px(7).gap(4).cursor_pointer()
           .tooltip(name==="Workflow"&&this.filter?"Show all stages":name==="Findings"&&this.item!=null?"Back to findings":
             name==="Artifacts"&&this.file?"All files":"Shortcut "+(i+1))
-          .hover(s=>s.bg(t.hover)).text_color(this.page===name?t.accent:t.muted)
-          .when(this.page===name,e=>e.font_bold().border_b(2).border_color(t.accent))
+          .hover(s=>s.bg(t.hover)).text_color(section===name?t.accent:t.muted)
+          .when(section===name,e=>e.font_bold().border_b(2).border_color(t.accent))
           .on_click((_,cx)=>{
             if(name==="Findings"&&this.page===name&&this.item!=null){closeSource(this);this.item=null;cx.notify();}
             else this.select(name,cx);
           })
-          .child(muted(String(i+1))).child(text(name==="Plan"?"Overview":name==="Workflow"?"Timeline":
-              name==="Findings"?"Findings "+r.findings.length:name==="Bounds"?"Bounds "+(r.bounds?.length??0):name))
+          .child(muted(String(i+1))).child(text(pageLabels[name]??name))
       )));
     if(this.page==="Findings"&&this.item!=null){
       const f=r.findings.find(x=>x.index===this.item);
       if(f)return panel.child(withSource(this,reading(r,f,this),t));
     }
-    const content=scroll("body-"+this.page+"-"+(this.file||this.filter?.title||this.state||"all")).gap(this.page==="Bounds"?1:3);
+    const content=scroll("body-"+this.page+"-"+(this.file||this.filter?.title||this.state||(this.onlyGaps?"gaps":"all"))).gap(this.page==="Bounds"?1:3);
+    // A clipped row at the bottom should visibly lead to the rest of the review.
+    if(this.page==="Plan")content.mode("always").pr(10).pb(10);
     if(this.page==="Plan")overviewHeader(r,content);
     if(this.page==="Plan"&&r.documents)this.planDocuments(r,content,t);
     else if(this.page==="Plan")overview(r,content,this);
     else if(this.page==="Bounds")bounds(r,content,this);
     else if(this.page==="Workflow") {
-      const context=[r.worktree?"Worktree · "+r.worktree:"",r.session?(r.agent||"Session")+" · "+r.session:"",
-        r.workers?"Workers · "+r.workers:"",r.detail].filter(Boolean);
+      content.child(line().child(text(this.filter?.title||"Agent activity",14).font_bold())
+        .when(!!this.filter,e=>e.child(selectable("show-all-stages",(_,cx)=>this.select("Workflow",cx)).py(2)
+          .child(text("All stages").text_color(t.accent))))
+        .child(fill()).child(button("configuration","Settings",(_,cx)=>this.select("Configuration",cx))));
+      const context=[r.worktree?"Worktree · "+r.worktree:"",...sessionDetails(r),r.detail].filter(Boolean);
       if(context.length)content.child(paragraph(context.join("    ·    ")).text_color(t.muted));
       if(!r.stages.some(s=>!this.filter||this.filter.kinds.includes(s.kind))){
         content.child(muted((this.filter?.title||"Review")+" · No run recorded yet."));
         return panel.child(content);
       }
-      const counts=r.stages.some(s=>s.kind==="judge" && (!this.filter || this.filter.kinds.includes(s.kind)));
-      const wide=this.wide,showStage=!this.filter;
-      const showStatus=r.stages.some(s=>s.state!=="done"&&(!this.filter||this.filter.kinds.includes(s.kind)));
+      const visible=r.stages.filter(s=>!this.filter||this.filter.kinds.includes(s.kind));
+      const counts=visible.some(s=>s.kind==="judge" && judgeInfo(s,r).count!=="—");
+      const wide=this.wide&&this.timelineWide!==false,showStage=!this.filter;
+      const models=wide && visible.some(s=>s.model||s.effort);
+      const chart=wide && visible.some(s=>s.state!=="cached"&&(r.documents?s.saved:Number.isFinite(s.from)&&Number.isFinite(s.to)));
+      const columns=displayedColumns(visible,this.compact);
+      if(!columns.some(([k])=>this.order===k))this.order=null;
       const head=tableHead()
-        .when(showStage,e=>e.child(cell("Stage",72)))
+        .when(showStage,e=>e.child(cell("Stage",62)))
         .child(fill().pl(15).child(text(this.filter?.title==="Judge"?"Files":"Task")))
-        .when(counts&&wide,e=>e.child(cell("Judged",54,true)))
-        .when(wide,e=>e.child(cell("Model · effort",148)).child(cell(r.documents?"Saved":"Timeline",112)));
-      for(const [field,label,width] of [...tokenColumns,["cost","Cost",51],["elapsed_ms","Elapsed",71]]){
+        .when(counts&&wide,e=>e.child(cell("Judged",53,true)))
+        .when(models,e=>e.child(cell("Model · effort",144).pl(7)))
+        .when(chart,e=>e.child(cell(r.documents?"Saved":"Timeline",112)));
+      for(const [field,label,width] of columns){
         const name=field==="input_tokens"?"Tokens in":label;
         const active=this.order===field;
         head.child(cell(name+(active?(this.ascending?" ↑":" ↓"):""),width,true,
@@ -1489,10 +1731,10 @@ export class Dialog {
             cx.notify();
           }));
       }
-      content.child(head.when(showStatus,e=>e.child(cell("Status",60,true))));
+      content.child(head);
       const ordered=[...r.stages.entries()].sort(([,a],[,b])=>{
         if(!this.order)return Number(b.state==="running")-Number(a.state==="running");
-        const value=s=>s[this.order]??(this.order==="elapsed_ms"&&s.minutes!=null?s.minutes*60000:null);
+        const value=s=>s.state==="cached"?null:s[this.order]??(this.order==="elapsed_ms"&&s.minutes!=null?s.minutes*60000:null);
         const x=value(a),y=value(b);
         if(x==null||y==null)return Number(x==null)-Number(y==null);
         return this.ascending?x-y:y-x;
@@ -1503,23 +1745,41 @@ export class Dialog {
         const judge=s.kind==="judge"?judgeInfo(s,r):null;
         const [status,ink]=jobStatus(s.state,t,this.error);
         const row=dataRow("stage-"+i,(_,cx)=>{this.candidate=null;this.selected=this.selected===s.label?null:s.label;cx.notify();});
-        const indices=judge?.linked.map(({f})=>"#"+f.index).join(", ");
-        const task=judge?judge.scope+(indices&&!this.filter?" · "+indices:""):taskName(s,r);
-        const model=[s.model||"Unrecorded",s.effort].filter(Boolean).join(" · ");
-        const taskBox=v_flex().flex_1().min_w(0).child(cell(task||"Details",null,false,[task,s.label].filter(Boolean).join(" · ")).font_semibold());
-        if(!wide)taskBox.child(muted(model).truncate());
+        const task=judge?judge.scope:taskName(s,r);
+        const model=[modelName(s.model),s.effort].filter(Boolean).join(" · ");
+        const taskBox=v_flex().flex_1().min_w(0);
+        const name=line().gap(5).min_w(0)
+          .child(cell(task||"Details",null,false,[task,s.label].filter(Boolean).join(" · ")).font_semibold());
+        if(s.state!=="done" && !(status==="Running" && judge?.current))
+          name.child(text(status,11.5).text_color(ink).font_semibold());
+        taskBox.child(name);
+        if(!wide){
+          const detail=[model,counts && judge?.count && judge.count!=="—"?judge.workload:""].filter(Boolean).join(" · ");
+          if(detail)taskBox.child(muted(detail).truncate().tooltip(detail));
+        }
+        if(this.compact&&s.state!=="cached"){
+          const usage=line().gap(8).flex_wrap();
+          const measures=tokenColumns.filter(([key])=>Number.isFinite(s[key]));
+          for(const [key,label] of measures)
+            usage.child(muted(label+" "+tokens(s[key])).tooltip(tokenTip(label,s[key])));
+          if(measures.length)taskBox.child(usage);
+        }
         if(judge?.current&&!this.error)taskBox.child(muted("Now "+judge.current).truncate().text_color(t.accent));
         else if(this.filter&&judge?.topic&&this.selected!==s.label)taskBox.child(muted((judge.linked.length?"":"Related · ")+scanTitle(judge.topic)).truncate());
         row.when(status==="Running"||this.selected===s.label,e=>e.bg(t.selected))
-          .when(showStage,e=>e.child(cell(stageTitle(s.kind),72)))
+          .when(showStage,e=>e.child(cell(stageTitle(s.kind),62)))
           .child(text(this.selected===s.label?"▾":"▸").text_color(t.accent)).child(taskBox)
-          .when(counts&&wide,e=>e.child(cell(judge?.count.replace(" judged","")??"",54,true,judge?.workload)))
-          .when(wide,e=>e.child(cell(model,148).text_color(t.muted)).child(r.documents?cell(s.saved?stamp(s.saved):"—",112):this.timeline(s,r,t)))
-          .children(tokenColumns.map(([field,label,width])=>cell(tokens(s[field]),width,true,tokenTip(label,s[field]))
-            .when(Number.isFinite(s[field]),e=>e.font_semibold())))
-          .child(cell(Number.isFinite(s.cost)?"$"+s.cost.toFixed(2):"—",51,true))
-          .child(cell(this.error&&s.state==="running"?"—":elapsed(s),71,true))
-          .when(showStatus,e=>e.child(cell(s.state==="done"?"":status,60,true,status).text_color(ink).font_semibold()));
+          .when(counts&&wide,e=>e.child(cell(judge&&judge.count!=="—"?judge.count.replace(" judged",""):"",53,true,judge?.workload)))
+          .when(models,e=>e.child(cell(model,144,false,[s.model,s.effort].filter(Boolean).join(" · ")).pl(7).text_color(t.muted)))
+          .when(chart,e=>e.child(s.state==="cached"?cell("",112):r.documents?cell(s.saved?stamp(s.saved):"",112):this.timeline(s,r,t)));
+        for(const [field,label,width] of columns){
+          const number=s[field];
+          const time=field==="elapsed_ms";
+          const value=s.state==="cached"?"":time?(this.error&&s.state==="running"?"":elapsed(s)):
+            !Number.isFinite(number)?"":field==="cost"?"$"+number.toFixed(2):tokens(number);
+          const hint=field.endsWith("_tokens")&&value?tokenTip(label,number):value;
+          row.child(cell(value==="—"?"":value,width,true,hint).when(!!value&&!time,e=>e.font_semibold()));
+        }
         content.child(row);
         if(this.selected===s.label)content.child(this.jobDetails(s,r,t));
       }
@@ -1531,7 +1791,7 @@ export class Dialog {
       }
       const findings=orderedFindings(r.findings);
       if(findings.length)content.child(outcomes(r,this));
-      if(!r.findings.length)content.child(muted("No structured verdicts. See Artifacts for the original report."));
+      if(!r.findings.length)content.child(muted("No structured verdicts. See Files for the original report."));
       if(findings.length)content.child(tableHead().child(cell("#",42)).child(cell("Finding"))
         .when(this.wide,e=>e.child(cell("Location",170))).child(cell("Severity",91)).child(cell("Verdict",84)));
       for(const f of findings) {
@@ -1548,6 +1808,8 @@ export class Dialog {
           .child(cell(f.state.toLowerCase(),84).text_color(ink).font_semibold()));
       }
     } else if(this.page==="Configuration") {
+      content.child(line().child(heading("Review settings")).child(fill())
+        .child(button("activity","Agent activity",(_,cx)=>this.select("Workflow",cx))));
       configuration(r,content,this);
     } else if(this.file) {
       content.child(line().child(text(this.file).font_semibold())
@@ -1603,18 +1865,19 @@ export class Dialog {
   }
   select(name,cx){
     closeSource(this);
-    this.page=name;this.candidate=null;this.item=null;this.filter=null;this.file=null;this.tableKey=null;this.selected=null;this.state=null;cx.notify();
+    this.page=name;this.onlyGaps=false;this.order=null;this.candidate=null;this.item=null;this.filter=null;this.file=null;this.tableKey=null;this.selected=null;this.state=null;cx.notify();
   }
   key(e,cx){
     if(e.modifiers.control||e.modifiers.alt||e.modifiers.platform)return;
     const k=e.key;
     if(this.p.screen!=="detail"||this.conversation)return;
     const pages=visibleSections(this.data);
+    const section=this.page==="Configuration"?"Workflow":this.page;
     if(k==="escape"&&this.source)closeSource(this);
     else if(k==="escape"&&this.item!=null)this.item=null;
     else if(k==="escape")return;
     else if(/^[1-6]$/.test(k)&&pages[Number(k)-1])this.select(pages[Number(k)-1],cx);
-    else if(k==="left"||k==="right")this.select(pages[(pages.indexOf(this.page)+(k==="right"?1:pages.length-1))%pages.length],cx);
+    else if(k==="left"||k==="right")this.select(pages[(pages.indexOf(section)+(k==="right"?1:pages.length-1))%pages.length],cx);
     else if(this.page==="Findings"&&["enter","up","down"].includes(k)){
       const list=orderedFindings(this.data?.findings??[]).filter(f=>!this.state||this.state==="All"||this.state===f.state);
       if(!list.length)return;
@@ -1639,15 +1902,14 @@ export class Dialog {
       .w_full().min_h(0).when(["detail","archive","new"].includes(page),e=>e.h_full())
       .p(page==="detail"?10:page==="new"?16:13).gap(page==="detail"?4:page==="new"?9:8).bg(t.popover).text_color(t.foreground).text_size(12.5)
       .child(line().child(page==="detail"&&!this.conversation&&this.data?
-        fill().truncate().font_bold().text_size(16).child(this.data.title).tooltip(this.data.title):
+        fill().child(paragraph((this.data.title||this.data.project||"Review").replaceAll("\x60",""))
+          .font_bold().text_size(16).line_height("21px")):
         text(this.conversation?"Claude Code":this.p.job?"Review settings":titles[page],17).font_semibold()).when(page!=="detail"||!!this.conversation||!this.data,e=>e.child(fill()))
         .when(!!this.conversation,e=>e.child(muted(this.handoff?"Waiting to resume this chat…":""))
           .child(button("back","Back to review",(_,cx)=>{this.conversation=null;this.post=null;this.origin=null;this.handoff=false;this.autoChat=false;cx.notify();})))
         .when(page==="detail"&&!this.conversation&&!!this.data&&(!this.data.documents||!!this.data.roundKey),e=>e.child(this.chatButton()))
         .when(page==="detail"&&!this.conversation&&!!this.data&&shared("layout")==="agent-workspace-plus",e=>e.child(
-          div().id("dock-review").text_color(t.accent).cursor_pointer().px(5).py(4).hover(s=>s.underline())
-            .on_click(()=>this.dockReview()).child("Show on right")))
-        .when(page==="detail"&&!this.conversation,e=>e.child(muted(this.page==="Findings"?"↑ ↓  Read":"← →").tooltip("1–"+visibleSections(this.data).length+"  Sections    ·    ← →  Navigate")))
+          button("dock-review","Show on right",()=>this.dockReview())))
         .when(page==="new",e=>e.child(this.editor.tabs(button,line)))
         .when(page==="archive",e=>e.child(button("new","New review",()=>show("new"),true)))
         .child(button("close",this.p.historyOverlay!=null?"Back to reviews":"Close",()=>closeOverlay(this.p.overlay))))

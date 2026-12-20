@@ -1,3 +1,4 @@
+import {AgentList, groupedBySpace} from "./agents.js";
 // Adapted from Herdr App 0.1.21 sheet-tabs for task titles and the workspace launch menu.
 import { View, div, svg, image, PathBuilder, Background } from "gpui-kit";
 import { Button, h_flex, v_flex, ScrollHandle } from "gpui-base";
@@ -14,16 +15,28 @@ const TAB_HEIGHT = 35;
 function label(tab, lead) {
   const prog = lead?.program?.name;
   const base = tab.named ? tab.name : prog ?? "Terminal";
-  if (lead?.terminal && (!tab.named || tab.name === prog)) {
-    const task = shared("workspace.info." + lead.terminal)?.topic || shared("workspace.sandboxes")?.[lead.terminal]?.task;
-    if (task) return task;
+  const terminal=lead?.terminal??lead?.address;
+  const topic=terminal && (shared("workspace.info."+terminal)?.topic || shared("workspace.sandboxes")?.[terminal]?.task);
+  const generic=value=>/^agent[ -]workspace$/i.test(value??"");
+  const manual=tab.named && tab.name!==prog && !generic(tab.name);
+  const resumed=manual && /^([\w.-]+)#(\d+) · (.+)$/.exec(tab.name);
+  if(resumed && Object.entries(shared("workspace.reviewSubjects")??{}).some(([key,subject])=>
+    key.endsWith("/"+resumed[1].toLowerCase()+"#"+resumed[2])&&subject===resumed[3].replaceAll("\x60","")))
+    return "#"+resumed[2]+" "+resumed[3].replaceAll("\x60","");
+  const match=/^(?:Review|Plan) · ([\w.-]+\/([\w.-]+)#(\d+))$/.exec((manual?tab.name:topic)??"");
+  if(match){
+    const subject=shared("workspace.reviewSubjects")?.[match[1].toLowerCase()];
+    return "#"+match[3]+" "+(subject||match[2]);
   }
+  if(!manual && topic && !generic(topic))return topic;
   if (!lead?.program?.agent) return base;
   const live = clean(lead.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
   const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
   const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
-  return (tab.name === prog || !tab.named) && telling ? live : base;
+  if(manual)return base;
+  if(telling && !generic(live))return live;
+  return (prog||"Agent")+(terminal?" · "+terminal:"");
 }
 
 // Black or white text, whichever reads better on a program's background.
@@ -57,6 +70,10 @@ function savedPanels() {
 export default class Tabs extends View {
   init(_props, cx) {
     // Opened as the popup listing tabs scrolled out of view.
+    if (props()?.part==="agents") {
+      this.agentList=new AgentList(cx,!checking());
+      return;
+    }
     if (props()?.hidden) {
       this.menu = { ids: props().hidden, at: 0, focus: cx.focus_handle(), scroll: ScrollHandle.new() };
       this.menu.focus.focus();
@@ -223,6 +240,24 @@ export default class Tabs extends View {
 
   render(cx) {
     const t = theme();
+    if (this.agentList) {
+      const side=findNode(layout(),SIDEBAR.id);
+      const narrow=!expanded(side?.size?.px);
+      const grouped=groupedBySpace();
+      const rows=this.agentList.rows(t,narrow,label);
+      return v_flex().size_full().min_h(0).text_size(12.5).text_color(t.foreground)
+        .when(!narrow,e=>e.child(h_flex().mx(12).h(29).items_center().flex_none()
+          .child(div().flex_1().font_semibold().child("Agents"))
+          .child(div().id("sort-agents").p(5).rounded(5).cursor_pointer().hover(s=>s.bg(t.hover))
+            .tooltip(grouped?"Grouped by space":"Sorted by priority")
+            .on_click(()=>openOverlay({mod:"agents",kind:"popup",width:200,height:140,props:{sortMenu:true}}))
+            .child(svg("mods/workspace-chrome/"+(grouped?"layers":"clock")+".svg").size(14)))))
+        .child(v_flex().id("workspace-agents").min_h(0).flex_1().px(narrow?0:6)
+          .overflow_y_scrollbar().mode("hover").children(rows)
+          .when(!narrow&&!rows.length,e=>e.child(div().px(8).text_color(t.muted).child("No active agents"))))
+        .when(narrow,e=>e.child(div().id("agents-expand").h(25).cursor_pointer().tooltip("Expand sidebar")
+          .on_click(()=>toggleSidebar()).child("»")));
+    }
     if (this.menu) return this.renderMenu(t);
     const space = spaces().find(p => p.active);
     const shown = space?.tabs ?? [];
@@ -281,7 +316,7 @@ export default class Tabs extends View {
       const programSheet = c.active && sheetColor;
       const ink = c.active ? sheetInk ?? t.foreground : t.muted;
       const squeeze = c.active && narrowTab;
-      const tab = h_flex().id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
+      const tab = h_flex().tooltip(name).id(`tab-${c.id}`).h(TAB_HEIGHT).px(squeeze ? 4 : 13).gap(squeeze ? 4 : 7).rounded_t(9).items_center().flex_none().text_size(12.5)
         .when(c.active, el => el.bg(sheetColor ?? t.background).font_medium()
           .when(Number.isFinite(tabWidth), tab => tab.max_w(Math.max(0, tabWidth - (compact ? 0 : 18))).tooltip(name)))
         .when(!programSheet, el => el.hover(s => s.bg(t.hover)))
@@ -329,10 +364,10 @@ export default class Tabs extends View {
     const more = (side, hidden) => div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center().when(side === "left", el => el.mr(4)).when(side === "right", el => el.ml(4).mr(6))
       .child(h_flex().id(`more-${side}`).h(22).px(7).items_center().rounded(11).text_size(11.5).font_medium()
         .bg(t.raised).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .accessibility_label(`${hidden.length} more tabs`).tooltip(`${hidden.length} more`)
+        .accessibility_label(`${hidden.length} more tabs`).tooltip("Show hidden tabs on the "+side)
         .on_mouse_down("left", stop).on_click(() => openOverlay({ mod: "workspace-tabs", kind: "popup", width: 220,
           height: Math.min(310, hidden.length * 31 + 10), props: { hidden } }))
-        .child(side === "left" ? `‹ ${hidden.length}` : `${hidden.length} ›`));
+        .child(svg("mods/workspace-chrome/chevron-"+side+".svg").size(12)).child(hidden.length+(hidden.length===1?" tab":" tabs")));
     const rect = PathBuilder.fill().move_to("0%", "0%").line_to("100%", "0%").line_to("100%", "100%").line_to("0%", "100%").close().build();
     const fade = side => div().absolute().top(0).h_full().w(36).when(side === "left", el => el.left(0)).when(side === "right", el => el.right(0))
       .child(globalThis.window.paint_path(rect, Background.linear_gradient(side === "left" ? 270 : 90, `${t.chrome}00`, t.chrome)).absolute().top(0).left(0).size_full());
