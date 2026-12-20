@@ -158,6 +158,17 @@ elif argv and argv[0] in ("config","save-defaults","preview","save-profile","pro
     from review_options import handle
     try:print(json.dumps(handle(root,*argv)))
     except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
+elif (len(argv)==2 and argv[0]=="coverage") or (len(argv)==4 and argv[0]=="revision"):
+    sys.path.insert(0,str(here))
+    import review_coverage
+    api=runpy.run_path(str(here/"snapshot.py"))
+    try:
+        tree,key,_,row=resolve_review(argv[1],api["workspaces"](),api)
+        if row or not key:raise ValueError("No completed review")
+        handler=review_coverage.index if argv[0]=="coverage" else review_coverage.revision_source
+        print(json.dumps(handler(tree,key,*argv[2:])))
+    except (KeyError,TypeError,ValueError,AttributeError,OSError,subprocess.SubprocessError):
+        sys.exit("No matching review artifacts")
 elif len(argv)==4 and argv[0]=="source":
     sys.path.insert(0,str(here))
     api=runpy.run_path(str(here/"snapshot.py"))

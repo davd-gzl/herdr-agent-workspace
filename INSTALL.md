@@ -72,6 +72,14 @@ In **Settings → Look**, open **Herdr Agent Workspace** and choose **Agent sess
 
 Open the local workspace and preview a review plan. Verify the repository and branch in the inbox before allowing any real publish.
 
+### Review coverage
+
+Copy the frontend and the matching adapters together. Coverage reads the round’s saved reports and local Git objects at the reviewed commit. Python uses the standard library. For Go function names, install Go. The adapter runs the bundled parser offline against source text, without building the project. If the parser or revision is unavailable, the file and its recorded evidence remain accessible.
+
+The bars show recorded properties. A source note or a cited test does not verify an entire rule. A verified result requires an exact obligation, matching commit, full scope, command, tool version, assumptions and a passing result. An open check takes precedence. A failing check is shown as contradicted. The adapter only reads these records.
+
+Line measurements are optional. A round can supply a local `coverage.json` containing `head` (the exact commit) and `files` keyed by repository-relative path. Only changed lines listed in exactly one of `executed_lines` or `missing_lines` count toward measured reach. An absent report leaves reach unmeasured.
+
 ### Named review profiles
 
 In **New review**, choose the models, effort, coverage and estimate, then select **+ Profile**. Enter a unique name and choose **Save profile**. The profile is available in this workspace on both tabs. **This review** accepts a PR link, `owner/repo#123` or a batch request. **Defaults → Save defaults** changes what future reviews start with. The target, commit pins and file paths stay with the current review.

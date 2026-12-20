@@ -22,6 +22,8 @@ Use the same task name in Agents and the tab strip. Keep explicit names. Start r
 
 Keep one clickable workflow above the review. Show recorded stages and, for an active run, label future assignments from the plan. Assume the reader is new to the PR. Open Overview with the saved explanation of what changes and why it matters. Keep the decision or draft verdict, the findings to check, gaps in recorded evidence and usage in view. Keep verdict and severity distinct. Show the original draft in Files. In Timeline, show per-agent measurements and links to settings. Omit empty columns, keep measured zeros and exclude reused calls from totals. Preserve the difference between missing evidence and evidence against a claim.
 
+Coverage opens on outstanding checks. Count each final property once across locations and keep its original finder notes. Show the affected function and its changed lines, the reason a check is open and what would resolve it. Separate a cited test from a verified obligation. Keep changed functions without linked rules visible under Unmapped functions. Never infer execution from a source location.
+
 Open New review with Ctrl+Alt+R. Show the current plan, model and effort controls, review defaults and budget threshold. Enable the third finder only after the second. Preserve the user's workspace model file. Show all recorded findings and their evidence.
 
 ## Built from

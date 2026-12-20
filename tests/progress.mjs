@@ -160,7 +160,7 @@ await task;
 assert.equal(pane.detail.path,round[0].path);
 assert.equal(state["workspace.reviewPanel"].path,round[0].path);
 assert.equal(matching(round,{run:"removed"}).length,0);
-const dialog=load("dialog");
+const dialog=load("coverage")+"\n"+load("dialog");
 const {Dialog,judgeInfo,scanTitle}=new Function(dialog+";return {Dialog,judgeInfo,scanTitle}")();
 // A review can exist before the runner log and before a Herdr space exists.
 const clicks=new Map(),openedPages=[],copy=[];
@@ -588,6 +588,38 @@ assert.ok(copy.includes("Needs evidence")&&!copy.includes("file.js:1"));
 assert.ok(sheet.onlyGaps);
 clicks.get("all-bounds")({},cx);
 assert.equal(sheet.onlyGaps,false);
+{
+  const data={items:[
+    {state:"Partial",rule:"Retries are bounded",why:"Only one case ran",next:"Measure retries",refs:[["queue.py",3]]},
+    {state:"Test cited",rule:"Jobs are ordered",refs:[["queue.py",10]]}],
+    files:[{kind:"code",path:"queue.py",added:4,ids:[0,1],functions:[
+      {name:"submit",line:1,end:5,added:1,ids:[0]},
+      {name:"poll",line:6,end:8,added:2},
+      {name:"take",line:9,end:14,added:1,ids:[1]}]}],
+    tasks:[{unit:"Check other callers",open:true}],catalog:[],tests:[]};
+  const index=new Function(dialog+";return coverageStats")()(data);
+  assert.equal(index.gaps,1);
+  assert.equal(index.tasks,1);
+  assert.equal(index.missing,1);
+  assert.equal(index.changed.length,3);
+  sheet.data.coverage=data;
+  const render=()=>{copy.length=0;sheet.detail();};
+  sheet.select("Plan",cx);render();
+  assert.ok(copy.includes("1 open check · 1 open task"));
+  clicks.get("coverage")({},cx);render();
+  assert.ok(copy.includes("Retries are bounded")&&!copy.includes("Jobs are ordered"));
+  assert.ok(copy.includes("Why")&&copy.includes("To verify")&&clicks.has("path-rule-0-0"));
+  clicks.get("coverage-Unmapped")({},cx);render();
+  assert.ok(copy.includes("poll")&&!copy.includes("submit")&&!copy.includes("Why open"));
+  clicks.get("coverage-All")({},cx);render();
+  assert.ok(copy.includes("take")&&copy.includes("poll"));
+  clicks.get("scope-project")({},cx);render();
+  assert.ok(copy.includes("Check other callers"));
+  sheet.widePanel=false;
+  clicks.get("scope-0")({},cx);render();
+  assert.ok(copy.includes("submit")&&copy.includes("Retries are bounded"));
+  delete sheet.data.coverage;
+}
 sheet.select("Workflow",cx);
 sheet.data.stages=[25,undefined,10400].map((n,i)=>({name:"task"+i,kind:"find",state:"done",label:"find:"+i,output_tokens:n}));
 sheet.detail();

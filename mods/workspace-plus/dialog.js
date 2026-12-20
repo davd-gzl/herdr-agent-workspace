@@ -1,4 +1,5 @@
 import {elapsed,followReview,openProgress} from "./progress.js";
+import {coverageStats,coverageView} from "./coverage.js";
 import {ReviewEditor} from "./editor.js";
 import {standalone} from "./start.js";
 import {dayMonth} from "./dates.js";
@@ -30,7 +31,7 @@ export function target(raw) {
 }
 
 export async function readRound(...args) {
-  const r=await exec(home()+"/.local/bin/ws-reviews",args,{cwd:root()});
+  const r=await exec(home()+"/.local/bin/ws-reviews",args,{cwd:root(),...(args[0]==="coverage"?{timeout:35000}:{})});
   if (r.code && args[0]==="source")throw Error(r.stderr?.trim()||"Reviewed file unavailable");
   if (r.code && ["enqueue","config","save-defaults","save-profile","preview","chat"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
   if (r.code && args[0]?.startsWith("early/"))throw Error("Review unavailable. Select the current run in Reviews.");
@@ -51,17 +52,24 @@ function closeSource(view){
   view.source=null;
 }
 function resolveSource(ref){
-  return readRound("source",ref.route,ref.file,String(ref.line));
+  const args=[ref.route,ref.file,String(ref.line)];
+  return readRound("source",...args).catch(error=>{
+    if(!ref.revision)throw error;
+    return readRound("revision",...args).then(file=>{
+      if(file.revision!==ref.revision)throw error;
+      return file;
+    });
+  });
 }
 function openLocation(view,{file,line},cx){
   closeSource(view);
-  const ref=view.source={route:view.path,file,line:Number(line??1)};
+  const ref=view.source={route:view.path,file,line:Number(line??1),revision:view.data?.coverage?.revision};
   cx.notify();
   cx.spawn(async cx=>{
     try{
       const target=await resolveSource(ref);
       if(view.source!==ref)return;
-      const value=await readTextFile(target.path);
+      const value=target.value??await readTextFile(target.path);
       if(view.source!==ref)return;
       if(value==null||value.includes("\0"))throw Error("Cannot preview this file");
       const lines=value.split("\n");
@@ -106,7 +114,7 @@ function withSource(view,main,t){
     .when(!view.widePanel,e=>e.h("54%").w_full().border_t(1).pt(6))
     .child(line().gap(6).pb(6)
       .child(fill().truncate().font_bold().child(ref.file.split("/").pop()+":"+ref.line).tooltip(ref.file))
-      .when(!!ref.code,e=>e.child(button("vs","Open in VS Code",(_,cx)=>openInCode(view,ref,cx),false,ref.opening)))
+      .when(!!ref.code&&!!ref.target?.path,e=>e.child(button("vs","Open in VS Code",(_,cx)=>openInCode(view,ref,cx),false,ref.opening)))
       .child(button("dismiss-source","×",(_,cx)=>{closeSource(view);cx.notify();}).tooltip("Close file preview")));
   if(ref.error)box.child(paragraph(ref.error).text_color(t.ansi1));
   if(ref.code)box.child(Editor.new(ref.code).flex_1().min_h(0));
@@ -344,7 +352,15 @@ function overview(r,content,view){
     if(needs.length>4)left.child(selectable("rest",(_,cx)=>view.select("Findings",cx))
       .child(text("See all findings ›").text_color(t.accent)));
   }
-  if(r.bounds?.length){
+  if(r.coverage){
+    const {gaps,tasks,missing,changed}=coverageStats(r.coverage);
+    const open=[gaps?gaps+(gaps===1?" open check":" open checks"):"",
+      tasks?tasks+(tasks===1?" open task":" open tasks"):""].filter(Boolean).join(" · ");
+    right.child(heading("Coverage")).child(dataRow("coverage",(_,cx)=>view.select("Bounds",cx)).px(0).py(0)
+      .child(fill().child(paragraph(open||"No open checks recorded").font_semibold()))
+      .child(text("Inspect ›").text_color(t.accent)));
+    if(changed.length)right.child(paragraph((changed.length-missing)+" of "+changed.length+" changed functions have a bound").text_color(t.muted).text_size(12));
+  }else if(r.bounds?.length){
     const gaps=r.bounds.filter(b=>!hasEvidence(b));
     const files=[...new Set(gaps.map(b=>b.file?.split("/").pop()).filter(Boolean))];
     right.child(heading("Coverage"));
@@ -705,7 +721,15 @@ function draftTable(md){
 function prose(key,md,t,view){
   const rich=(suffix,s)=>{
     const links=new Map();
-    const linked=!view||s.includes("](")?s:s.replace(/\x60([\w./+-]+\.[\w-]+)(?::([1-9]\d*)(?:-\d+)?)?\x60/g,(span,file,n)=>{
+    const annotated=view?.page==="Bounds"?s.replace(/\brows? \d+(?:(?:, | and | or )\d+)*/gi,match=>
+      match.replace(/\d+/g,n=>{
+        const found=view.data?.findings?.find(f=>String(f.index)===n);
+        if(!found)return n;
+        const url="review-finding-"+n;
+        links.set(url,{finding:found.index});
+        return "[#"+n+"]("+url+")";
+      }).replace(/^rows?(?= \[)/i,word=>word.length===3?"finding":"findings")):s;
+    const linked=!view||annotated.includes("](")?annotated:annotated.replace(/\x60([\w./+-]+\.[\w-]+)(?::([1-9]\d*)(?:-\d+)?)?\x60/g,(span,file,n)=>{
       if(file.startsWith("/")||file.split("/").includes("..")||(!n&&!file.includes("/")))return span;
       const url="review-source-"+links.size;
       links.set(url,{file,line:n});
@@ -715,7 +739,8 @@ function prose(key,md,t,view){
       .text_size(s.startsWith("|")?13:14).line_height("22px").text_color(t.foreground);
     if(links.size)block.on_link_click((url,cx)=>{
       const ref=links.get(url);
-      if(ref)openLocation(view,ref,cx);
+      if(ref?.finding!=null){view.select("Findings",cx);view.item=ref.finding;}
+      else if(ref)openLocation(view,ref,cx);
     });
     return block;
   };
@@ -899,7 +924,7 @@ export function decisionChoices(value){
 // surface without advertising empty sections or unrecorded work.
 function visibleSections(r){
   return sections.filter(name=>{
-    if(name==="Bounds")return !!r?.bounds?.length;
+    if(name==="Bounds")return !!r?.coverage||!!r?.bounds?.length;
     if(name==="Findings")return !r?.documents && (!!r?.findings?.length || r?.status==="running");
     return true;
   });
@@ -1123,6 +1148,7 @@ export class Dialog {
         const data=await fn();
         if(ticket===this.ticket) {
           this.data=data;this.error=null;
+          if(this.p.screen==="detail"&&!data.documents&&!this.autoChat)this.readCoverage(data,cx);
           if(this.p.screen==="detail"&&this.autoChat&&!this.origin)this.findChat(cx,true);
         }
       } catch(e) {
@@ -1393,6 +1419,25 @@ export class Dialog {
       .child(div().absolute().left(left).top(0).w(width).h(6).rounded(3).bg(color));
   }
 
+  readCoverage(review,cx){
+    const path=this.path,previous=this.coverageCache;
+    if(previous?.path===path){
+      review.coverage=previous.data;
+      if(previous.pending||Date.now()-previous.at<30000||
+        (previous.data&&review.status!=="running"&&previous.updated===review.updated))return;
+    }else{
+      this.coverageFile=this.coverageFilter=null;this.coverageFold=new Set();
+    }
+    const cache=this.coverageCache={path,at:Date.now(),updated:review.updated,data:review.coverage,pending:true};
+    cx.spawn(async cx=>{
+      try{
+        const index=await readRound("coverage",path);
+        if(this.path!==path||this.coverageCache!==cache||!this.data)return;
+        if(index.files.length||index.items.length||index.tasks.length)this.data.coverage=cache.data=index;
+      }catch{ /* Older installations and incomplete launches still have finder notes. */ }
+      finally{cache.pending=false;cx.notify();}
+    });
+  }
   async readPreview(review,file,previous){
     if(!file||this.autoChat)return null;
     const path=this.path;
@@ -1687,6 +1732,10 @@ export class Dialog {
       const f=r.findings.find(x=>x.index===this.item);
       if(f)return panel.child(withSource(this,reading(r,f,this),t));
     }
+    if(this.page==="Bounds"&&r.coverage){
+      const ui={text,muted,fill,line,scroll,paragraph,prose,separator,locationLink,button,openLocation};
+      return panel.child(withSource(this,coverageView(r.coverage,this,ui),t));
+    }
     const content=scroll("body-"+this.page+"-"+(this.file||this.filter?.title||this.state||(this.onlyGaps?"gaps":"all"))).gap(this.page==="Bounds"?1:3);
     // A clipped row at the bottom should visibly lead to the rest of the review.
     if(this.page==="Plan")content.mode("always").pr(10).pb(10);
@@ -1865,6 +1914,7 @@ export class Dialog {
   }
   select(name,cx){
     closeSource(this);
+    if(name==="Bounds"){this.coverageFile=this.coverageFilter=null;this.coverageFold=new Set();}
     this.page=name;this.onlyGaps=false;this.order=null;this.candidate=null;this.item=null;this.filter=null;this.file=null;this.tableKey=null;this.selected=null;this.state=null;cx.notify();
   }
   key(e,cx){

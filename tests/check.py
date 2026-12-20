@@ -438,6 +438,7 @@ if __name__ == "__main__":
     check_review_box()
     check_hangup()
     check_review_source()
+    subprocess.run([sys.executable, "-IB", root/"tests/check_coverage.py"], check=True)
     check_resize()
     check_recovery()
     check_inbox()
