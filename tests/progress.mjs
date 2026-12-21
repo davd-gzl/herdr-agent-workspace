@@ -176,7 +176,7 @@ const widget=()=>{
   return obj;
 };
 const terminalClicks=[];
-const ui={...api,openReviewTerminal:(_,path)=>terminalClicks.push(path),sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
+const ui={...api,chatTip:()=>"Open",openReviewTerminal:(_,path)=>terminalClicks.push(path),sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
   h_flex:widget,v_flex:widget,div:widget,svg:widget,settings:()=>({}),phase};
 const Desk=new Function(...Object.keys(ui),load("main").replace("default class","class")+";return Desk")(...Object.values(ui));
 new Desk().reviewRows({},[{...early,title:"fix(core): handle missing values",active:false}],[],widget);
@@ -260,6 +260,7 @@ assert.deepEqual(reviewList({list:[]},[early],"",7,9*86400000),[]);
       events.push(args);
       if(args[0]==="do")return {code:0,stdout:JSON.stringify({tab:"new-tab"})};
       if(args[0]==="chat")return {code:0,stdout:JSON.stringify(options)};
+      if(args[0]==="desktop")return {code:0,stdout:JSON.stringify({opened:true})};
       return {code:0,stdout:JSON.stringify({documents:{"design-comment.md":"Text"}})};
     }};
   const {openReviewTerminal:open,Dialog:ChatDialog}=new Function(...Object.keys(localChat),dialog+
@@ -297,6 +298,13 @@ assert.deepEqual(reviewList({list:[]},[early],"",7,9*86400000),[]);
   assert.equal(state["workspace.tabViews"]["new-tab"],"main");
   delete options.terminal;
   options.kind="resume";
+  closed.length=0;
+  review.chatButton();
+  clicks.get("review-chat")({modifiers:{shift:true}},cx);
+  await task;
+  assert.deepEqual(events.at(-1),["desktop",review.path,options.id]);
+  assert.equal(review.chatError,null);
+  assert.deepEqual(closed,[]);
   for(const same of [true,false]){
     state["workspace.tabViews"]["new-tab"]="chat";
     space.active=same;
@@ -687,6 +695,19 @@ assert.ok(copy.includes("1 bound needs evidence · 2 total"));
   copy.length=0;sheet.detail();
   for(const s of ["Local verdict · APPROVE","No changes needed.","Lint was not run.","Warning × 1 · Unrated × 1","The outputs matched."])assert.ok(copy.includes(s),s);
   clicks.get("result-2")({},cx);assert.equal(sheet.page,"Findings");assert.equal(sheet.item,2);
+  sheet.data={...before,status:"finished",round:"9-abcdef012",launchModel:"claude-opus-5-5",
+    config:{...before.config,settings:[{key:"second",value:"mistral-5-0-flash"}]},
+    fix:{verdict:"COMMENT",reason:"No blocker.",applied:{"2":["abcdef012"]}},
+    stages:[{kind:"find",state:"done",label:"Finder",model:"mistral-5-0-flash",events:[]}],
+    findings:[{index:2,title:"Bounded retry",state:"CONFIRMED",band:"Suggestion",file:"src/a.py",line:2}]};
+  sheet.select("Plan",cx);copy.length=0;sheet.detail();
+  for(const s of ["Fix","Applied","Opus 5.5","Mistral Flash 5.0","Bounded retry","a.py:2"])assert.ok(copy.includes(s),s);
+  assert.equal(copy.filter(s=>s==="Opus 5.5").length,1);
+  assert.equal(copy.filter(s=>s==="Mistral Flash 5.0").length,1);
+  delete sheet.data.launchModel;delete sheet.data.fix;
+  copy.length=0;sheet.detail();
+  assert.ok(copy.includes("Review")&&copy.includes("Agents")&&!copy.includes("Launched by"));
+  clicks.get("verify-2")({},cx);assert.equal(sheet.item,2);
   sheet.data=before;sheet.select("Plan",cx);sheet.detail();
 }
 clicks.get("coverage")({},cx);

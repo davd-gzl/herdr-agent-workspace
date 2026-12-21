@@ -8,9 +8,14 @@ here=Path(__file__).resolve().parent
 argv=sys.argv[1:]
 reader=here/"round.mjs"
 def read(*args,tree=root):
-    # Only the installed reader and the main workspace supply code.
-    cmd=["/usr/bin/node","--permission",*[f"--allow-fs-read={p}" for p in (here/"findings.mjs",reader,here/"review-reader",root/"tools/paseo-plugin/server",tree/"projects")],str(reader),*args]
-    return subprocess.check_output(cmd,text=True,env=dict(os.environ,WS_REVIEW_TREE=str(tree)))
+    # Resolve one trusted reader before restricting Node. A missing directory
+    # cannot be probed under Node's file permissions. Never load from a linked tree.
+    sources=(here/"review-reader",Path.home()/".local/share/agent-workspace/review-reader",root/"tools/paseo-plugin/server")
+    module=next((p/"rounds.ts" for p in sources if (p/"rounds.ts").is_file()),None)
+    if not module:sys.exit("Missing review reader. Install the workspace review adapter.")
+    allowed=(here/"findings.mjs",reader,module.parent,tree/"projects")
+    cmd=["/usr/bin/node","--permission",*[f"--allow-fs-read={p}" for p in allowed],str(reader),*args]
+    return subprocess.check_output(cmd,text=True,env=dict(os.environ,WS_REVIEW_TREE=str(tree),WS_REVIEW_READER=str(module)))
 def matching_setup(key,root=root):
     # Accept only an exact current round with its own matching setup, never a nearby re-review.
     import re
@@ -107,6 +112,9 @@ def early_page(tree,key,row):
     row["documents"]={}
     if key:
         directory=tree/key
+        sys.path.insert(0,str(here))
+        from review_coverage import launch_info
+        launch_info(tree,key,row)
         for name in ("plan.md","design-comment.md"):
             path=directory/name
             if (path.resolve()==path and path.is_file() and path.stat().st_size<=512000):
@@ -130,7 +138,7 @@ def early_page(tree,key,row):
             metrics=metadata(name)
             if not metrics:continue
             step["saved"]=(directory/name).stat().st_mtime
-            for k in ("harness","attempts","cost"):
+            for k in ("harness","attempts","cost","model","effort"):
                 if k in metrics:step[k]=metrics[k]
             usage=metrics.get("usage")
             if isinstance(usage,dict):
@@ -178,17 +186,18 @@ elif len(argv)==4 and argv[0]=="source":
     except (KeyError,TypeError,AttributeError,OSError,subprocess.SubprocessError):
         sys.exit("Reviewed file unavailable")
     except ValueError as e:sys.exit(str(e))
-elif len(argv)>=2 and argv[0]=="chat":
+elif (len(argv)>=2 and argv[0]=="chat") or (len(argv)==3 and argv[0]=="desktop"):
     sys.path.insert(0,str(here))
-    from review_chat import lookup,origin
+    from review_chat import lookup,desktop
     api=runpy.run_path(str(here/"snapshot.py"))
     tree,key,_,_=resolve_review(argv[1],api["workspaces"](),api)
     if not key:sys.exit("Waiting for a review folder")
     try:
+        if argv[0]=="desktop":
+            print(json.dumps(desktop(tree,key,argv[2])))
+            sys.exit()
         info=lookup(tree,key,*argv[2:])
         info.update(folder=str(tree),key=key)
-        if info["kind"] in ("external","focus"):
-            info["id"]=origin(tree,key)
         print(json.dumps(info))
     except (ValueError,OSError,KeyError,TypeError) as e:sys.exit(str(e))
 elif argv in (["live"],["runs"]) or (argv and argv[0].startswith(("early/","tree/","projects/"))):
@@ -250,10 +259,11 @@ elif argv in (["live"],["runs"]) or (argv and argv[0].startswith(("early/","tree
         else:
             detail=json.loads(read(key,tree=tree))
             sys.path.insert(0,str(here))
-            from review_coverage import finder_topics, fix_summary
+            from review_coverage import finder_topics, fix_summary, launch_info
+            launch_info(tree,key,detail)
             try:finder_topics(tree,key,detail)
             except (OSError,ValueError,KeyError,TypeError,RuntimeError):pass
-            if (tree/key/"loop").is_file():
+            if detail.get("mode")=="Fix":
                 try:fix_summary(tree,key,detail)
                 except (ValueError,TypeError,AttributeError,OSError,subprocess.SubprocessError):pass
             if prefix:detail["worktree"]=tree.name

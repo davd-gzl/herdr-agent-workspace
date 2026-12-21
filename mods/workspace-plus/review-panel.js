@@ -2,7 +2,7 @@ import {Refresh,reviewFolder} from "./refresh.js";
 import {div} from "gpui-kit";
 import {h_flex,v_flex} from "gpui-base";
 import {checking,run,settings,shared,setShared,terminals} from "herdr";
-import {modelName,sessionDetails,readRound,show,openReviewTerminal,reviewData,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices} from "./dialog.js";
+import {modelName,sessionDetails,readRound,show,openReviewTerminal,reviewData,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices,chatTip} from "./dialog.js";
 import {openProgress,phase,elapsed} from "./progress.js";
 
 const requestKey = "workspace.reviewPanel";
@@ -109,7 +109,7 @@ export class ReviewPanel {
     const reference=ref=>line().px(5).py(2)
       .child(title(ref.split("/").pop(),ref).font_bold())
       .when(!!path,e=>e.child(label(this.chatPending?"Opening…":"Open Claude Code",t.accent).id("rp-chat").cursor_pointer().py(3)
-        .hover(s=>s.underline()).on_click((_,cx)=>openReviewTerminal(this,path,r||row||{name:ref},cx))));
+        .tooltip(chatTip()).hover(s=>s.underline()).on_click((e,cx)=>openReviewTerminal(this,path,r||row||{name:ref},cx,null,e?.modifiers?.shift))));
     const body=v_flex().id("review-scroll-"+(r?this.path:"pending")).flex_1().min_h(0)
       .px(7).py(5).gap(2).overflow_y_scrollbar().mode("hover");
     const root=v_flex().when(!!uiFont,e=>e.font_family(uiFont)).size_full().min_w(0).bg(t.background).text_color(t.foreground).text_size(12)

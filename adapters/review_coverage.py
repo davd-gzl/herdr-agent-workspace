@@ -160,14 +160,97 @@ def repository(tree, directory, args, sha):
             continue
 
 
+def launch_info(tree, key, detail):
+    """Use this revision's saved launch, never today's model defaults or a worker."""
+    directory = tree/key
+    if read(directory, "loop"):
+        detail["mode"] = "Fix"
+    suffix = directory.name.split("-")[-1]
+    profile = record(directory, "review-profile.json")
+    args = record(directory, "launch.json").get("args") or {}
+    if not isinstance(args, dict):
+        args = {}
+    for head, source in ((profile.get("head"), profile.get("orchestrator")), (args.get("pr_head"), args)):
+        if not (isinstance(head, str) and re.fullmatch("[a-f0-9]{40}", head) and head.startswith(suffix)):
+            continue
+        if source is args and args.get("round_dir") != str(key):
+            continue
+        model = source.get("model") if isinstance(source, dict) else None
+        if isinstance(model, str) and model.strip():
+            detail["launchModel"] = model.strip()
+            break
+    if "launchModel" not in detail and "claims.md" in detail.get("files", []) and not detail.get("mode"):
+        # Older reviews often retain only the assembled record.
+        claims_header(directory, detail, record(directory, "result.json"))
+
+
+def matches_target(value, ref):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    # Branch reviews have no PR. Their complete target still has to match the record.
+    if not ref:
+        return True
+    repo, number = re.escape(str(ref.get("repo"))), re.escape(str(ref.get("number")))
+    return bool(re.fullmatch(r"(?:"+repo+r"#|https://github\.com/"+repo+r"/pull/)"+number+r"(?:[ ,][^\r\n]*)?", value))
+
+
+def claims_header(directory, detail, result):
+    """Match the saved title to its complete target, round number and revision."""
+    number, suffix = directory.name.split("-", 1)
+    claims = read(directory, "claims.md")
+    header = re.match(r"# Claims: ([^\n]+) round (\d+), ([a-f0-9]{7,40})\b([^\n]*)", claims)
+    if not header or header[2] != number:
+        return
+    if not matches_target(header[1], detail.get("target")):
+        return
+    if result:
+        sha = result.get("sha")
+        if not (result.get("target")==header[1] and isinstance(sha,str) and re.fullmatch("[a-f0-9]{40}",sha)
+                and sha.startswith(suffix) and sha.startswith(header[3])):
+            return
+    else:
+        # Before result.json the directory and the heading used short hashes.
+        if not (suffix.startswith(header[3]) or header[3].startswith(suffix)):
+            return
+    model = re.match(r", ([\w./:-]+), ", header[4])
+    if model:
+        detail.setdefault("launchModel", model[1])
+    preset = re.search(r", ([a-z-]+) review\s*$", header[4])
+    settings = detail.get("config", {}).get("settings", [])
+    if preset and not any(x.get("key") == "preset" for x in settings):
+        settings.append(dict(key="preset", value=preset[1]))
+    return claims
+
+
+def applied_changes(claims):
+    """The Applied table links finding numbers to commits, not to retest results."""
+    section = re.search(r"^## Applied[ \t]*\n(.*?)(?=^## |\Z)", claims, re.M | re.S)
+    if not section:
+        return {}
+    rows = [cells(line) for line in section[1].splitlines() if line.strip().startswith("|")]
+    if not rows or rows[0][:2] != ["Commit", "Findings"]:
+        return {}
+    changes = {}
+    for row in rows[2:]:
+        if len(row) < 2 or not re.fullmatch(r"[a-f0-9]{7,40}", row[0].strip("\x60")):
+            continue
+        for value in row[1].split(","):
+            number = value.strip().lstrip("#")
+            if number.isdigit():
+                changes.setdefault(number, []).append(row[0].strip("\x60"))
+    return changes
+
+
 def fix_summary(tree, key, detail):
     """Use the recorded local outcome, never infer publication or passing CI."""
     directory, args, sha = review(tree, key)
-    ref = detail.get("target") or {}
-    target = str(ref.get("repo"))+"#"+str(ref.get("number"))
     result = record(directory, "result.json")
-    if not read(directory, "loop") or result.get("sha") != sha or result.get("target") != target:
+    # The reader resolves the leading repo#PR. Follow-up rounds append a
+    # description. The complete target must still match the claims heading.
+    if not (read(directory, "loop") and result.get("sha") == sha
+            and matches_target(result.get("target"), detail.get("target"))):
         return
+    claims = claims_header(directory, detail, result)
     fix = detail["fix"] = {"revision":sha}
     if detail.get("titleFrom") == "slug":
         repo = repository(tree, directory, args, sha)
@@ -176,19 +259,14 @@ def fix_summary(tree, key, detail):
                 subject = git(repo, "show", "--no-patch", "--no-show-signature", "--format=%s", sha).decode("utf8", "replace").strip()
             except (OSError, subprocess.SubprocessError):
                 subject = ""
-            if subject:
+            if subject and not subject.startswith("snapshot: uncommitted work over "):
                 detail.update(title=subject, titleFrom="commit")
-    claims = read(directory, "claims.md")
-    header = re.match(r"# Claims: "+re.escape(target)+r" round (\d+), ([a-f0-9]{7,40})\b([^\n]*)", claims)
-    if not header or not sha.startswith(header[2]) or header[1] != directory.name.split("-")[0]:
+    if not claims or detail.get("status") != "finished" or result.get("stopped"):
         return
-    preset = re.search(r", ([a-z-]+) review\s*$", header[3])
-    settings = detail.get("config", {}).get("settings", [])
-    if preset and not any(x.get("key") == "preset" for x in settings):
-        settings.append(dict(key="preset", value=preset[1]))
-    if detail.get("status") != "finished" or result.get("stopped"):
-        return
-    verdict = re.search(r"^Verdict: (APPROVE|REQUEST[_ ]CHANGES|COMMENT)\b[. ,:;-]*(.*)$",
+    applied = applied_changes(claims)
+    if applied:
+        fix["applied"] = applied
+    verdict = re.search(r"^Verdict: (APPROVE|REQUEST[_ ]CHANGES|NEEDS[_ ]DISCUSSION|COMMENT)\b[. ,:;-]*(.*)$",
                         claims.split("\n## ",1)[0], re.M)
     if verdict:
         fix.update(verdict=verdict[1].replace("_"," "), reason=verdict[2].strip())

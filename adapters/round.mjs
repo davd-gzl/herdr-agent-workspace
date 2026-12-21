@@ -5,8 +5,9 @@ import path from "node:path";
 import fs from "node:fs";
 const root = process.env.WS_REVIEW_TREE || process.cwd();
 const localReader=new URL("./review-reader/rounds.ts",import.meta.url);
-const {findRounds, summarise, readRoundFile} = await import(fs.existsSync(localReader)?localReader:
-  pathToFileURL(path.join(process.cwd(),"tools/paseo-plugin/server/rounds.ts")));
+const reader=process.env.WS_REVIEW_READER?pathToFileURL(process.env.WS_REVIEW_READER):
+  fs.existsSync(localReader)?localReader:pathToFileURL(path.join(process.cwd(),"tools/paseo-plugin/server/rounds.ts"));
+const {findRounds, summarise, readRoundFile} = await import(reader);
 const [key, file] = process.argv.slice(2);
 // Only discovery needs to walk the archive. Match findRounds' directory
 // rules for a known round, including rejecting symlinks and missing logs.

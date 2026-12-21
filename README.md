@@ -104,7 +104,8 @@ active review.
 
 The graph stays above the review as you scroll. A green check marks a
 finished stage. Running jobs appear first within their stage. Click a stage
-to inspect its jobs or draft. **Overview** shows the decision or findings.
+to inspect its jobs or draft. **Overview** identifies a review or fix, the
+launch model when recorded, and any findings linked to local fixes.
 
 Open **Timeline** to compare input and output tokens, cost and elapsed time
 by agent. Click a column heading to sort. Expand a job for exact usage and
@@ -113,7 +114,12 @@ reported progress against the assigned count when available.
 
 Open **Findings** for evidence. Click **Reviews** in the sidebar to search
 history. Expand the **Rounds** count to see earlier runs for that target.
-Reopen its chat if the transcript is available.
+**Open Claude Code** focuses the running chat or resumes it in Herdr.
+To continue in Claude Desktop, exit the chat first, then Shift-click the
+same button. Desktop uses its own permissions. The apps take turns with
+the same session ID and share only that transcript through a hard link.
+Both locations must be on the same filesystem. Separate histories are
+never overwritten or merged.
 
 ![Confirmed calendar finding with the finder, judge and three test outcomes](media/finding.png)
 > Herdr’s **Findings** view with sample evidence. The test expected February
@@ -168,11 +174,12 @@ model accounts, speech weights and review history are separate.
 | Standalone | Linux, Python 3 and a signed-in `claude`, `codex` or `vibe` on Herdr’s path |
 | Offline checks | Git, Python 3 and Node.js 24 |
 | Workspace broker | An asynchronous `agent-os session` broker with `libexec/inside/ws-status` and its publishing wrappers |
-| Workspace reviews | Git, a signed-in `gh`, Node.js 24, GNU patch and a trusted `~/Projects/agent-workspace` with the `/ws:review` command, `models.json`, `workspace.json`, `skills/scripts` and `tools/paseo-plugin/server/rounds.ts` |
+| Workspace reviews | Git, a signed-in `gh`, Node.js 24, GNU patch and a trusted `~/Projects/agent-workspace` with the `/ws:review` command, `models.json`, `workspace.json`, `skills/scripts` and a local review reader |
 | Dictation | PipeWire's `pw-record`, a Python environment with NumPy and pywhispercpp, and the Whisper base model |
 
-An empty workspace folder cannot supply the [model resolver](adapters/review_options.py#L40-L45)
-or the [review reader](adapters/round.mjs#L6-L7). The dashboard reads the
+The [review adapter](adapters/ws-reviews) looks for `review-reader/rounds.ts`
+alongside the adapter, then in `~/.local/share/agent-workspace`. Older
+workspaces can supply `tools/paseo-plugin/server/rounds.ts` instead. The dashboard reads the
 runner’s locks and logs. Managed sessions mount the workspace read-only. Inside
 it, a review chat writes only its round folder, plus its box for someone
 else’s pull request, or the shared Go caches in fix mode.

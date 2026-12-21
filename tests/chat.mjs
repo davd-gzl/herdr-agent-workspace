@@ -3,6 +3,40 @@ import {fileURLToPath} from "node:url";
 import assert from "node:assert/strict";
 process.chdir(fileURLToPath(new URL("../mods/",import.meta.url)));
 const code=fs.readFileSync("chat/main.js","utf8");
+{
+  const messages=[],files=[],cx={spawn:fn=>{task=fn(cx);}};
+  let task,paths=null;
+  const pick=async options=>{
+    assert.equal(options.multiple,true);
+    if(paths===false)throw Error();
+    return paths;
+  };
+  const proto=new Function("pickFiles","notify","return ({"+
+    code.slice(code.indexOf("  pickFiles(cx) {"),code.indexOf("  refreshOnStatus(cx,term)"))+"})")(pick,m=>messages.push(m));
+  proto.addFiles=paths=>files.push(...paths);
+  proto.pickFiles(cx);await task;
+  assert.deepEqual([files,messages],[[],[]]);
+  paths=["/path with spaces","/second"];
+  proto.pickFiles(cx);await task;
+  assert.deepEqual(files,paths);
+  paths=false;
+  proto.pickFiles(cx);await task;
+  assert.equal(messages.length,1);
+}
+// Copy through the app and cancel the previous confirmation on rapid clicks.
+{
+  const proto=new Function("return ({"+code.slice(code.indexOf("  copyOut("),code.indexOf("  hover(key)"))+"})")();
+  let cancel=0, expire;
+  const copied=[],cx={write_to_clipboard:t=>copied.push(t),notify(){},
+    timer:{after:(ms,cb)=>{expire=cb;return {cancel:()=>cancel++};}}};
+  proto.copyOut("one","u",cx);
+  proto.copyOut("two\nthree","a",cx);
+  assert.deepEqual(copied,["one","two\nthree"]);
+  assert.equal(cancel,1);
+  assert.equal(proto.copied,"a");
+  expire(cx);
+  assert.equal(proto.copied,null);
+}
 // Opening, scrolling and filtering the command picker never dispatches a command.
 {
   const source=fs.readFileSync("chat/commands.js","utf8").replace(/^import .*$/gm,"").replaceAll("export ","");

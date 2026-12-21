@@ -8,7 +8,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar, TextView, TextareaState, Textarea, Popover, HoverCard, InputState, Input } from "gpui-base";
 import {
   checking, exec, hc, run, props, terminals, panes, spaces, theme, settings, appHome, home,
-  watchFolder, nextCommand, pickFolder, shared, setShared, closeOverlay, machines, openOverlay, notify,
+  watchFolder, nextCommand, pickFolder, pickFiles, shared, setShared, closeOverlay, machines, openOverlay, notify,
   fonts, layout, layoutOptions, keys, window as appWindow,
 } from "herdr";
 import * as fs from "fs/promises";
@@ -28,7 +28,7 @@ import { emojify, emojiMatches } from "./emoji.js";
 import { parsePrompt, choose, toggleChoice, menuAtBottom } from "./prompt.js";
 import { loadCommands, matchCommands, commandSummary, commandOrder } from "./commands.js";
 import { askSide, sessionOf, control, listSessions, listAgySessions, askCodexSide, codexCalls } from "./sdk.js";
-import { copyText, pasteImage, pickFiles, imageSize } from "./platform.js";
+import { pasteImage, imageSize } from "./platform.js";
 import { live, liveSnapshot } from "./stream.js";
 import { CodexHandoff } from "./handoff.js";
 import { HandoffTracer } from "./trace.js";
@@ -889,12 +889,14 @@ export default class Chat extends View {
 
   // Copies text and shows a ✓ on the button `id` for a moment.
   copyOut(text, id, cx) {
-    cx.spawn(async (cx) => {
-      if (!(await copyText(text))) return notify({ title: "No clipboard tool", body: "Install wl-clipboard or xclip to copy", level: "warning", timeout: 4000 });
-      this.copied = id;
+    cx.write_to_clipboard(text);
+    this.copied = id;
+    cx.notify();
+    this.copyTimer?.cancel();
+    this.copyTimer = cx.timer.after(1500, cx => {
+      this.copied = null;
+      this.copyTimer = null;
       cx.notify();
-      await exec("sh", ["-c", "sleep 1.5"]);
-      if (this.copied === id) { this.copied = null; cx.notify(); }
     });
   }
 
@@ -934,7 +936,7 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       const r = await hc(["send", con.terminal, shellCommands(code)]);
       if (r.code !== 0) this.error = `Couldn't run it in ${con.terminal}: ${r.stderr.trim() || "hc send failed"}`;
-      await exec("sh", ["-c", "sleep 1.5"]);
+      await sleep(cx, 1500);
       if (this.ran === id) this.ran = null;
       cx.notify();
     });
@@ -1397,9 +1399,10 @@ export default class Chat extends View {
       const n = Number(args) || 1;
       const said = (this.t?.entries ?? []).filter((x) => x.kind === "assistant");
       const text = said[said.length - n]?.text;
-      if (text) copyText(text).then((ok) => notify(ok ? { title: "Copied", body: n > 1 ? `Response ${n} from the end` : "Last response", timeout: 2000 }
-        : { title: "No clipboard tool", body: "Install wl-clipboard or xclip to copy", level: "warning", timeout: 4000 }));
-      else notify({ title: "Nothing to copy yet", timeout: 2000 });
+      if (text) {
+        cx.write_to_clipboard(text);
+        notify({ title: "Copied", body: n > 1 ? `Response ${n} from the end` : "Last response", timeout: 2000 });
+      } else notify({ title: "Nothing to copy yet", timeout: 2000 });
       return clear();
     }
     if (cmd.action === "permissions" && !args && this.current().kind) {
@@ -4443,9 +4446,10 @@ export default class Chat extends View {
   // The + button: the system's file picker.
   pickFiles(cx) {
     cx.spawn(async (cx) => {
-      const paths = await pickFiles();
-      if (paths === null) notify({ title: "No file picker", body: "Install zenity or kdialog, or drop files on the chat", level: "warning", timeout: 5000 });
-      else if (paths.length) this.addFiles(paths, cx);
+      const paths = await pickFiles({ prompt: "Attach", multiple: true }).catch(() => {
+        notify({ title: "Couldn’t open the file picker", body: "Drop files on the chat to attach them.", level: "warning", timeout: 5000 });
+      });
+      if (paths?.length) this.addFiles(paths, cx);
     });
   }
 

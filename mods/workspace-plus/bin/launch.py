@@ -1,7 +1,7 @@
 """Host launcher for local Herdr sessions. The broker and callback stay off the mount list."""
 from pathlib import Path
+from contextlib import nullcontext
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -172,17 +172,6 @@ def launch(address,agent,command,root,cap=None,review_root=None,source=None,fix=
                 args.extend(["--ro",str(path)])
     else:
         args.append("--"+agent)
-    if source:
-        import recovery
-        recovery.copy_chat(source, logs)
-    elif agent=="claude" and command[1:2]==["--resume"]:
-        sid=command[command.index("--resume")+1]
-        from review_chat import transcript
-        old=transcript(root,sid)
-        if not old:raise ValueError("Review transcript unavailable")
-        dest=logs/"projects"/old.parent.name
-        dest.mkdir()
-        shutil.copyfile(old,dest/old.name)
     args.extend(["--ro",str(root),"--rw",str(logs),"--env","WS_LOGS","--env","WS_WORKDIR",
                  "--env","WS_ROOT","--env","WORKSPACE_ROOT"])
     cwd = Path.cwd()
@@ -230,7 +219,19 @@ def launch(address,agent,command,root,cap=None,review_root=None,source=None,fix=
     installed = home/".local/bin/herdr-ask"
     if installed.resolve() == hook:
         hook = installed
-    with register(address,agent,cap,logs):
+    guard=nullcontext()
+    sid=command[2] if agent=="claude" and command[1:2]==["--resume"] and len(command)>2 else None
+    if sid:
+        from review_chat import handoff,transcript,link_transcript
+        guard=handoff(root,sid)
+    with guard, register(address,agent,cap,logs):
+        if sid:
+            old=source[0] if source else transcript(root,sid)
+            if not old or old.stem!=sid:raise ValueError("Review transcript unavailable")
+            link_transcript(old,logs/"projects"/old.parent.name/old.name)
+        elif source:
+            import recovery
+            recovery.copy_chat(source,logs)
         env=dict(os.environ,AGENT_OS_WS_ROOT=str(workspace),AGENT_OS_ASK=str(hook),
                  WS_ROOT=str(root),WORKSPACE_ROOT=str(review_root or root),
                  WS_WORKDIR=str(work),WS_LOGS=str(logs),PATH=str(home/".local/bin")+":"+os.environ["PATH"])

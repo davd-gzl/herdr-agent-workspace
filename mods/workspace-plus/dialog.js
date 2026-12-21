@@ -34,7 +34,7 @@ export function target(raw) {
 export async function readRound(...args) {
   const r=await exec(home()+"/.local/bin/ws-reviews",args,{cwd:root(),...(["coverage","enqueue"].includes(args[0])?{timeout:35000}:{})});
   if (r.code && args[0]==="source")throw Error(r.stderr?.trim()||"Reviewed file unavailable");
-  if (r.code && ["enqueue","config","save-defaults","save-profile","preview","chat"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
+  if (r.code && ["enqueue","config","save-defaults","save-profile","preview","chat","desktop"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
   if (r.code && args[0]?.startsWith("early/"))throw Error("Review unavailable. Select the current run in Reviews.");
   if (r.code) throw Error("Waiting for a readable local review log. Check the local Paseo reader if this persists.");
   return JSON.parse(r.stdout);
@@ -77,7 +77,8 @@ async function resumeReview(info,r,compose){
   else await openTerminalTab("space.new",{machine:"",folder,tab:name,argv},compose);
 }
 
-export function openReviewTerminal(owner,path,review,cx,post=null){
+export function chatTip(){return "Open in Herdr · Shift-click to continue a closed session in Claude Desktop";}
+export function openReviewTerminal(owner,path,review,cx,post=null,desktop=false){
   if(!path||owner.chatPending)return;
   owner.chatPending=path;
   owner.chatError=null;
@@ -90,8 +91,17 @@ export function openReviewTerminal(owner,path,review,cx,post=null){
     let draft;
     try{
       let info=await lookup();
-      if(info.kind==="external")return fail("Claude Code is open outside Herdr. Close that session there, then retry.");
+      if(owner.p?.screen==="detail"&&owner.path!==path)return;
+      if(info.kind==="external")return fail("This chat is open outside Herdr. End that session before resuming here.");
       if(!info.id||!["focus","resume"].includes(info.kind))return fail("Couldn’t identify the original Claude Code session.");
+      if(desktop&&!post){
+        if(info.kind==="focus")return fail("End the active Herdr chat with /exit before opening it in Claude Desktop.");
+        try{
+          const result=await readRound("desktop",path,info.id);
+          if(!result.opened)return fail("Claude Desktop did not accept the session.");
+        }catch(e){fail(e.message);}
+        return;
+      }
       if(post){
         const {file,ai,body}=post;
         const current=path.startsWith("early/")?(await readRound(path)).documents?.[file]:await readRound(path,file);
@@ -218,14 +228,17 @@ const fill=()=>div().min_w(0).flex_1();
 const heading=s=>text(s,14).font_bold().pt(5).pb(2);
 const isKnown=value=>value!=null && String(value).trim()!=="" && !/^(?:unknown|unavailable|—|-)$/i.test(String(value).trim());
 function settingsRow(entries){
-  return line().gap(15).flex_wrap().children(entries.filter(({value})=>isKnown(value)).map(({key,value})=>{
+  return line().gap(15).flex_wrap().children(entries.filter(({value})=>isKnown(value)).map(({key:label,value,tip})=>{
+    const key=label.toLowerCase();
     const name=typeof value==="boolean"?value?"Yes":"No":/^local-[a-f0-9]{10,}$/i.test(value)?"Custom":
-      key==="second"?modelName(value):value;
+      ["second","launched by","planner"].includes(key)?modelName(value):value;
     const t=theme();
     const ink=key==="preset"?t.accent:key==="scope"?(settings().dark?"#c6afff":"#7047af"):
       key==="profile"?green():t.foreground;
-    return line().gap(5).child(muted(key[0].toUpperCase()+key.slice(1)))
-      .child(text(name,12.5).font_bold().text_color(ink).tooltip(String(value)));
+    const icon=["launched by","planner"].includes(key)&&modelIcon(value);
+    return line().gap(5).child(muted((label[0].toUpperCase()+label.slice(1)).replaceAll("_"," ")))
+      .when(!!icon,e=>e.child(icon.size(14)))
+      .child(text(name,12.5).font_bold().text_color(ink).tooltip(tip||String(value)));
   }));
 }
 const scroll=id=>v_flex().id(id).flex_1().min_h(0).gap(6).overflow_y_scrollbar().mode("hover");
@@ -380,7 +393,9 @@ const hasEvidence=b=>b.reports?.some(x=>[x.settled_by,x.evidence].some(note=>not
 export function modelName(value){
   return String(value??"").replace(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/i,(_,family,v,m)=>
     family[0].toUpperCase()+family.slice(1)+" "+v+"."+m)
-    .replace(/^mistral-large-(\d+)-(\d+)$/i,"Mistral Large $1.$2");
+    .replace(/^mistral-large-(\d+)-(\d+)$/i,"Mistral Large $1.$2")
+    .replace(/^mistral-(\d+)-(\d+)-flash$/i,"Mistral Flash $1.$2")
+    .replace(/^zai-glm-(\d+)-(\d+)$/i,"GLM $1.$2");
 }
 // Use one complete, attributed paragraph. Never turn a list, code sample
 // or an unexplained option number into the introduction to a review.
@@ -403,7 +418,11 @@ function prSummary(markdown,r){
 // says nothing about approval, publication or the outcome of external checks.
 function fixChecks(r,left,view){
   const t=theme(), fix=r.fix;
-  if(fix.reason)left.child(paragraph(fix.reason).font_semibold());
+  if(fix.reason){
+    const previous=/^Not blocking, defects the branch did not introduce: row (\d+), (\w+) at \x60[^\x60]+\x60, the merge base shares it(?:; row \d+, \w+ at \x60[^\x60]+\x60, the merge base shares it)*\.$/.exec(fix.reason);
+    const reason=previous?(fix.reason.includes("; row ")?"The flagged issues predate":previous[2]+" #"+previous[1]+" predates")+" this PR. No blocking change requested.":fix.reason;
+    left.child(paragraph(reason).font_semibold().when(previous,e=>e.tooltip(fix.reason)));
+  }
   if(fix.checks){
     left.child(heading("Local checks"));
     for(const note of fix.checks.split(/(?<=\.)\s+(?=[^\n.]{1,60}\b(?:was not run|did not run|skipped)\b)/i)){
@@ -412,12 +431,44 @@ function fixChecks(r,left,view){
         .when(skipped,e=>e.font_semibold().text_color(t.blocked)));
     }
   }
-  if(r.files.includes("claims.md"))left.child(selectable("fix-record",(_,cx)=>{
-    view.select("Artifacts",cx);view.readFile("claims.md",cx,r);
-  }).px(0).py(2).child(text("Full round record ›").text_color(t.accent)));
 }
-function overview(r,content,view){
+function findingSummary(f,r,view){
+  const t=theme(), confirmed=f.state==="CONFIRMED", applied=r.fix?.applied?.[f.index];
+  const label=confirmed?f.band||"Confirmed":"Verify";
+  const color=!confirmed?t.accent:/^(Critical|Warning)$/i.test(label)?t.blocked:t.muted;
+  const meta=line().gap(8).flex_wrap().child(text(label+" #"+f.index,12).font_bold().text_color(color));
+  if(f.file&&f.file!=="—")meta.child(locationLink(text([f.file.split("/").pop(),f.line].filter(Boolean).join(":"),12),
+    view,"overview-"+f.index,f.file,f.line));
+  if(applied)meta.child(text("Applied",12).font_semibold().text_color(green()).tooltip("Applied in "+applied.join(", ")));
+  return dataRow("verify-"+f.index,(_,cx)=>{view.select("Findings",cx);view.item=f.index;})
+    .border_t(1).border_color(t.border)
+    .child(v_flex().flex_1().min_w(0).gap(2).child(meta).child(paragraph(f.title))).child(muted("›"));
+}
+
+function overviewModels(r){
+  const groups=new Map();
+  for(const job of r.stages){
+    if(job.state==="cached"||!isKnown(job.model))continue;
+    if(!groups.has(job.model))groups.set(job.model,new Set());
+    groups.get(job.model).add(stageTitle(job.kind));
+  }
+  const launch=isKnown(r.launchModel);
+  const lead=launch?r.launchModel:r.stages.find(s=>["plan","planner"].includes(s.kind)&&isKnown(s.model))?.model;
+  const settings=r.config.settings.filter(({key,value})=>isKnown(value)&&
+    !(key==="second"&&(value===lead||groups.has(value))));
+  if(lead){
+    const roles=groups.get(lead);
+    settings.unshift({key:launch?"launched by":"planner",value:lead,tip:roles?lead+" · "+[...roles].join(", "):lead});
+    groups.delete(lead);
+  }else if(groups.size){
+    settings.unshift({key:"agents",value:[...groups.keys()].map(modelName).join(" · ")});
+    groups.clear();
+  }
+  return {settings,workers:groups};
+}
+function overview(r,content,view,workers){
   const t=theme();
+  const files=drafts(r);
   const saved=view.preview;
   const draft=saved && draftParts(saved.body,true);
   const posted=!!draft&&/^Posted: https?:\/\//m.test(saved.body.split("\n\n",1)[0]);
@@ -448,15 +499,13 @@ function overview(r,content,view){
   }
   if(r.findings.length){
     left.child(heading("Findings")).child(outcomes(r,view));
-    const needs=orderedFindings(r.findings).filter(f=>!["CONFIRMED","REFUTED"].includes(f.state)||
-      (f.state==="CONFIRMED"&&/^(Critical|Warning)$/i.test(f.band)));
-    for(const f of needs.slice(0,4)){
-      const action=f.state==="CONFIRMED"?f.band:"Verify";
-      left.child(dataRow("verify-"+f.index,(_,cx)=>{
-        view.select("Findings",cx);view.item=f.index;
-      }).items_start().child(text(action+" #"+f.index,13).font_bold().text_color(action==="Verify"?t.accent:t.blocked))
-        .child(fill().child(paragraph(f.title))).child(muted("›")));
-    }
+    // A full comment below already carries minor findings. Fixes often have no draft.
+    const needs=orderedFindings(r.findings).filter(f=>f.state!=="REFUTED"&&
+      (!draft||f.state!=="CONFIRMED"||/^(critical|warning)$/i.test(f.band)));
+    const priority=f=>f.state!=="CONFIRMED"?0:({critical:1,warning:2,nit:3}[f.band?.toLowerCase()]??4);
+    needs.sort((a,b)=>priority(a)-priority(b));
+    const count=draft?4:8;
+    for(const f of needs.slice(0,count))left.child(findingSummary(f,r,view));
     if(r.fix&&!needs.length){
       for(const f of orderedFindings(r.findings).slice(0,4)){
         const reason=f.judges?.find(j=>j.state===f.state&&j.details)?.details;
@@ -469,20 +518,22 @@ function overview(r,content,view){
           .child(muted("›")));
       }
     }
-    if(needs.length>4)left.child(selectable("rest",(_,cx)=>view.select("Findings",cx))
+    if(needs.length>count)left.child(selectable("rest",(_,cx)=>view.select("Findings",cx))
       .child(text("See all findings ›").text_color(t.accent)));
   }
   if(r.coverage){
-    const {gaps,tasks,missing,changed}=coverageStats(r.coverage);
+    const {gaps,tasks,missing,changed,firstGap}=coverageStats(r.coverage);
     const open=[gaps?gaps+(gaps===1?" open check":" open checks"):"",
       tasks?tasks+(tasks===1?" open task":" open tasks"):""].filter(Boolean).join(" · ");
     right.child(heading("Coverage")).child(dataRow("coverage",(_,cx)=>view.select("Bounds",cx)).px(0).py(0)
       .child(fill().child(paragraph(open||"No open checks recorded").font_semibold()))
       .child(text("Inspect ›").text_color(t.accent)));
+    if(firstGap&&gaps===1)right.child(paragraph(firstGap.rule));
     if(r.fix){
       const counts=new Map();
       for(const {state} of r.coverage.items)counts.set(state,(counts.get(state)||0)+1);
-      if(counts.size)right.child(paragraph([...counts].map(([label,n])=>n+" "+label.toLowerCase()).join(" · ")).text_color(t.muted));
+      const checks=[...counts].filter(([label])=>["Inspected","Test cited","Verified"].includes(label));
+      if(checks.length)right.child(paragraph(checks.map(([label,n])=>n+" "+label.toLowerCase()).join(" · ")).text_color(t.muted));
       const files=r.coverage.files.filter(f=>f.added||f.removed);
       if(files.length){
         right.child(heading("Changed files"));
@@ -509,15 +560,23 @@ function overview(r,content,view){
   const execution=[calls.length?calls.length+(calls.length===1?" agent job":" agent jobs"):"",
     reused?reused+" reused":"",retried.length?retried.length+" retried":""].filter(Boolean);
   if(execution.length){
-    right.child(heading("Execution")).child(line().child(cell(execution.join(" · ")))
+    right.child(separator()).child(heading("Execution")).child(line().child(cell(execution.join(" · ")))
       .child(selectable("setup",(_,cx)=>view.select("Configuration",cx)).px(0).py(1)
         .child(text("Settings ›").text_color(t.accent))));
+    for(const [model,roles] of workers){
+      const icon=modelIcon(model);
+      right.child(line().flex_wrap().gap(5).child(muted([...roles].join(" + ")))
+        .when(!!icon,e=>e.child(icon.size(14)))
+        .child(text(modelName(model),12.5).font_semibold().tooltip(model)));
+    }
   }
+  if(r.fix&&r.files.includes("claims.md"))right.child(selectable("fix-record",(_,cx)=>{
+    view.select("Artifacts",cx);view.readFile("claims.md",cx,r);
+  }).px(0).py(2).child(text("Full round record ›").text_color(t.accent)));
   if(view.wide && (r.bounds?.length||execution.length) && (r.findings.length||active.length))
     content.child(h_flex().gap(16).items_start().flex_none().child(left.flex_1())
       .child(right.w("34%").pl(14).border_l(1).border_color(t.border)));
   else content.child(left.flex_none()).child(right.flex_none());
-  const files=drafts(r);
   if(files.length){
     content.child(separator()).child(line().child(heading(posted?"Review comment":"Review draft")).child(fill())
       .when(!!saved,e=>e.child(button("open-draft","Original & actions",(_,cx)=>{
@@ -704,9 +763,8 @@ function tokenTotals(stages){
   return {jobs,totals,reported:reported.length>0,total:reported.reduce((sum,x)=>sum+x.count,0),
     partial:totals.some(x=>x.n<jobs.length)};
 }
-function overviewHeader(r,content){
+function overviewHeader(r,content,settings){
   const {jobs,totals,reported}=tokenTotals(r.stages);
-  const settings=r.config.settings.filter(({value})=>isKnown(value));
   if(!settings.length&&!reported)return;
   const row=line().w_full().py(3).flex_wrap().justify_between();
   if(settings.length)row.child(settingsRow(settings));
@@ -1638,8 +1696,8 @@ export class Dialog {
   }
   chatButton(){
     return button("review-chat",this.chatPending?"Opening…":"Open Claude Code",
-      (_,cx)=>openReviewTerminal(this,this.path,this.data,cx),false,!!this.chatPending)
-      .tooltip("Open this review’s Claude Code session in the terminal");
+      (e,cx)=>openReviewTerminal(this,this.path,this.data,cx,null,e?.modifiers?.shift),false,!!this.chatPending)
+      .tooltip(chatTip());
   }
   postButtons(file,body){
     const box=line().gap(5);
@@ -1747,6 +1805,7 @@ export class Dialog {
   detail() {
     const r=this.data,t=theme();
     if(!r) return muted(this.error?"":"Reading review…");
+    const fixing=r.mode==="Fix"||!!r.fix;
     this.wide=this.widePanel&&!this.source;
     const section=this.page==="Configuration"?"Workflow":this.page;
     const panel=v_flex().id("review-details").flex_1().min_h(0).gap(4)
@@ -1761,7 +1820,8 @@ export class Dialog {
       .child(line().flex_wrap().child(text(r.target?r.target.repo+"#"+r.target.number:r.project,14).text_color(t.accent)
           .when(!!r.target,e=>e.id("open-pr").cursor_pointer().hover(s=>s.underline())
             .on_click((_,cx)=>cx.open_url("https://github.com/"+r.target.repo+"/pull/"+r.target.number))))
-        .when(!!r.round,e=>e.child(muted((r.fix?"Fix · ":"")+String(r.round).replace(/^(\d+)(?:-.*)?$/,"Round $1")+" ▾")
+        .child(text(fixing?"Fix":"Review",13).font_bold().text_color(fixing?green():t.foreground))
+        .when(!!r.round,e=>e.child(muted(String(r.round).replace(/^(\d+)(?:-.*)?$/,"Round $1")+" ▾")
           .id("round-history").cursor_pointer().hover(s=>s.text_color(t.accent)).tooltip("Review history · "+r.round)
           .on_click(()=>show("archive",r.target?r.target.repo+"#"+r.target.number:r.project))))
         .child(fill())
@@ -1795,11 +1855,13 @@ export class Dialog {
     }
     const content=scroll("body-"+this.page+"-"+(this.file||this.filter?.title||this.state||(this.onlyGaps?"gaps":"all"))).gap(this.page==="Bounds"?1:3);
     // A clipped row at the bottom should visibly lead to the rest of the review.
-    if(this.page==="Plan")content.mode("always").pr(10).pb(10);
-    if(this.page==="Plan")overviewHeader(r,content);
-    if(this.page==="Plan"&&r.documents)this.planDocuments(r,content,t);
-    else if(this.page==="Plan")overview(r,content,this);
-    else if(this.page==="Bounds")bounds(r,content,this);
+    if(this.page==="Plan"){
+      content.mode("always").pr(10).pb(10);
+      const models=overviewModels(r);
+      overviewHeader(r,content,models.settings);
+      if(r.documents)this.planDocuments(r,content,t);
+      else overview(r,content,this,models.workers);
+    }else if(this.page==="Bounds")bounds(r,content,this);
     else if(this.page==="Workflow") {
       content.child(line().child(text(this.filter?.title||"Agent activity",14).font_bold())
         .when(!!this.filter,e=>e.child(selectable("show-all-stages",(_,cx)=>this.select("Workflow",cx)).py(2)
@@ -2033,7 +2095,8 @@ export class Dialog {
       .w_full().min_h(0).when(["detail","archive","new"].includes(page),e=>e.h_full())
       .p(page==="detail"?10:page==="new"?16:13).gap(page==="detail"?4:page==="new"?9:8).bg(t.popover).text_color(t.foreground).text_size(12.5)
       .child(line().child(page==="detail"&&this.data?
-        fill().child(paragraph((this.data.title||this.data.project||"Review").replaceAll("\x60",""))
+        fill().child(paragraph((this.data.titleFrom==="slug"?this.data.title.replace(/^\d+-/,"").replaceAll("-"," ").replace(/^./,s=>s.toUpperCase()):
+          this.data.title||this.data.project||"Review").replaceAll("\x60",""))
           .font_bold().text_size(16).line_height("21px").when(this.data.titleFrom==="commit",e=>e.tooltip("Reviewed commit · "+this.data.fix?.revision?.slice(0,9)))):
         text(this.p.job?"Review settings":titles[page],17).font_semibold()).when(page!=="detail"||!this.data,e=>e.child(fill()))
         .when(page==="detail"&&!!this.data&&(!this.data.documents||!!this.data.roundKey),e=>e.child(this.chatButton()))

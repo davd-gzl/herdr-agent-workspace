@@ -140,6 +140,30 @@ def check():
         fixed=load()
         assert [i["state"] for i in fixed["items"]]==["Test cited"]
         assert fixed["files"][0]["added"] and fixed["files"][0]["functions"]
+        assert detail["launchModel"]=="example"
+        original=(folder/"claims.md").read_text()
+        result=json.loads((folder/"result.json").read_bytes())
+        for recorded,valid in [(target+", fixes from the prior round",True),(target+"0",False),
+                               ("https://github.com/example/demo/pull/1",True),("other/demo#1",False)]:
+            write("result.json",{**result,"target":recorded})
+            (folder/"claims.md").write_text(original.replace(target,recorded)+
+                "\n## Applied\n| Commit | Findings |\n| --- | --- |\n| \x60ab12345\x60 | 1, #2 |\n")
+            page=dict(target=detail["target"],status="finished",config=dict(settings=[]))
+            cov.launch_info(tree,key,page)
+            cov.fix_summary(tree,key,page)
+            assert page["mode"]=="Fix"
+            if valid:
+                assert page["fix"]["applied"]=={"1":["ab12345"],"2":["ab12345"]}
+                assert page["launchModel"]=="example"
+            else:
+                assert "fix" not in page and "launchModel" not in page
+        write("result.json",result)
+        (folder/"claims.md").write_text(original)
+        for head,expected in [(sha,"saved"),(base,None)]:
+            write("review-profile.json",dict(head=head,orchestrator=dict(model="saved")))
+            page={}
+            cov.launch_info(tree,key,page)
+            assert page.get("launchModel")==expected
         (folder/"claims.md").write_text((folder/"claims.md").read_text().replace(sha[:9],base[:9]))
         cov.fix_summary(tree,key,detail)
         assert detail["fix"]==dict(revision=sha)

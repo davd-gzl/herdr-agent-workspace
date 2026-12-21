@@ -23,7 +23,7 @@ export function coverageStats(data){
   const tasks=data.tasks.filter(task=>task.open).length;
   const tests=code.reduce((n,f)=>n+(f.hit??0)+(f.miss??0),0);
   const hits=code.reduce((n,f)=>n+(f.hit??0),0);
-  return {code,changed,missing,gaps,tasks,tests,hits};
+  return {code,changed,missing,gaps,tasks,tests,hits,firstGap:data.items.find(attention)};
 }
 
 export function coverageView(data,view,ui){

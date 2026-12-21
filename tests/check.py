@@ -543,8 +543,9 @@ def check_recovery():
             recovery.restore("t1", agent, sid, relative, tmp, "-")
             start.assert_called_once_with("t1", agent, argv, Path(tmp), review_root=None,
                                           source=(source, Path(tail)))
-            recovery.copy_chat(start.call_args.kwargs["source"], Path(tmp)/"new")
-            assert (Path(tmp)/"new"/record.relative_to(Path(tmp)/(agent+"-one"))).read_text() == "original"
+            if agent!="claude":
+                recovery.copy_chat(start.call_args.kwargs["source"], Path(tmp)/"new")
+                assert (Path(tmp)/"new"/record.relative_to(Path(tmp)/(agent+"-one"))).read_text() == "original"
             start.reset_mock()
             for addr, key in [("t2", sid), ("t1", "2"+sid[1:])]:
                 try:
@@ -554,6 +555,75 @@ def check_recovery():
                 else:
                     raise AssertionError("Mismatched terminal or session accepted")
             start.assert_not_called()
+
+
+def check_installed_reader():
+    # An uninstalled checkout can use the trusted local reader. Node must
+    # never have to probe a missing bundled directory under --permission.
+    with tempfile.TemporaryDirectory() as tmp:
+        home=Path(tmp)
+        tree=home/"workspace"
+        (tree/"projects").mkdir(parents=True)
+        for name in ("ws-reviews","round.mjs","findings.mjs"):
+            shutil.copy(root/"adapters"/name,home/name)
+        env=dict(os.environ,HOME=tmp,WS_ROOT=str(tree))
+        reader=home/".local/share/agent-workspace/review-reader/rounds.ts"
+        reader.parent.mkdir(parents=True)
+        reader.write_text("export const findRounds=()=>[];")
+        assert json.loads(subprocess.check_output([home/"ws-reviews","history"],env=env))==[]
+
+
+def check_handoff():
+    from contextlib import nullcontext
+    from unittest.mock import patch
+    import review_chat as chat
+    sid="11111111-1111-4111-8111-111111111111"
+    key="projects/sample/reviews/demo/1-abcdef012"
+    with tempfile.TemporaryDirectory() as tmp:
+        tree=Path(tmp)/"project"
+        (tree/key).mkdir(parents=True)
+        history=Path(tmp)/".local/state/agent-workspace/chats"
+        cli=Path(tmp)/"claude"
+        cli.write_text('#!/bin/sh\n[ -t 0 ] && [ -t 1 ] || exit 2\nprintf "%s\\n" "$@" > "$HOME/request"\n')
+        cli.chmod(0o700)
+        with patch.dict(os.environ,HOME=tmp,PATH=tmp,OSC7577_TOKEN="",XDG_STATE_HOME=tmp), \
+                patch.object(launch,"history",history),patch.object(approvals,"sessions",return_value=[]), \
+                patch.object(chat,"origin",return_value=sid):
+            native=chat.logs(tree)/(sid+".jsonl")
+            source=history/"claude-one/projects"/native.parent.name/native.name
+            source.parent.mkdir(parents=True)
+            source.write_text("one\n")
+            def refused():
+                try:chat.desktop(tree,key,sid)
+                except ValueError:return
+                raise AssertionError("unexpected Desktop handoff")
+            with patch.object(chat,"active",return_value=42):refused()
+            with chat.handoff(tree,sid):refused()
+            assert not native.exists() and not (Path(tmp)/"request").exists()
+            assert chat.desktop(tree,key,sid)=={"opened":True}
+            assert (Path(tmp)/"request").read_text().splitlines()==["--desktop","--resume",sid]
+            assert source.samefile(native)
+            with native.open("a") as f:f.write("two\n")
+            command=chat.command(tree,key,sid)
+            assert command==["claude","--resume",sid]
+            with patch.object(launch,"broker_paths",return_value=(tree/"runner",tree)), \
+                    patch.object(launch,"register",return_value=nullcontext()),patch.object(launch,"check_mounts"), \
+                    patch.object(subprocess,"Popen") as popen:
+                popen.return_value.wait.return_value=0
+                assert launch.launch("t1","claude",command,tree)==0
+                resumed=Path(popen.call_args.kwargs["env"]["WS_LOGS"])/"projects"/native.parent.name/native.name
+                assert resumed.samefile(native) and resumed.read_text()=="one\ntwo\n"
+                assert popen.call_args.args[0][-3:]==command
+            with resumed.open("a") as f:f.write("three\n")
+            assert native.read_text()=="one\ntwo\nthree\n"
+            native.unlink()
+            native.write_text("different\n")
+            try:chat.link_transcript(source,native)
+            except ValueError:pass
+            else:raise AssertionError("divergent transcript replaced")
+            assert native.read_text()=="different\n" and resumed.samefile(source)
+
+
 def check_inbox():
     # Redirect both implementations before making a single request.
     with tempfile.TemporaryDirectory() as tmp:
@@ -596,6 +666,8 @@ if __name__ == "__main__":
     subprocess.run([sys.executable, "-IB", root/"tests/check_coverage.py"], check=True)
     check_resize()
     check_recovery()
+    check_installed_reader()
+    check_handoff()
     check_inbox()
     print("Layout, shortcuts and isolated approval checks passed")
     if shutil.which("herdr-app"):

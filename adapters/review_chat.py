@@ -1,6 +1,7 @@
 """Match a review round to a local Claude Code transcript without exposing chat text."""
 from pathlib import Path
-import json,re,subprocess,time,uuid
+from contextlib import contextmanager
+import fcntl,json,os,pty,re,subprocess,time,uuid
 from review_options import digest,location,write
 
 SID=re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
@@ -10,9 +11,63 @@ def logs(root):
 def transcript(root,sid):
     if not SID.fullmatch(sid):return None
     folder=logs(root)
-    from launch import history
+    history=Path.home()/".local/state/agent-workspace/chats"
     options=[folder/(sid+".jsonl"),*history.glob("claude-*/projects/"+folder.name+"/"+sid+".jsonl")]
     return max((p for p in options if p.resolve()==p and p.is_file()),key=lambda p:p.stat().st_mtime_ns,default=None)
+
+
+def link_transcript(source, dest):
+    """Expose only the selected transcript, with the same bytes and identity in both homes."""
+    if (not SID.fullmatch(source.stem) or source.name != source.stem+".jsonl" or
+            dest.name != source.name or source.resolve()!=source or not source.is_file() or
+            source.stat().st_uid!=os.getuid() or dest.parent.resolve()!=dest.parent):
+        raise ValueError("Invalid Claude conversation")
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.link(source,dest,follow_symlinks=False)
+    except FileExistsError:
+        if dest.is_symlink() or not source.samefile(dest):
+            raise ValueError("Two histories exist for this chat. Neither was replaced.") from None
+    except OSError as exc:
+        raise ValueError("Cannot share this conversation across these folders. No copy was made.") from exc
+
+
+@contextmanager
+def handoff(root,sid):
+    """Serialize two simultaneous opens before Claude registers its process."""
+    if not SID.fullmatch(sid):
+        raise ValueError("Invalid session ID")
+    folder=location(root,"state")/"sessions"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (folder/(sid+".lock")).open("a") as lock:
+        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise ValueError("This conversation is already opening in Herdr.") from None
+        if active(sid):raise ValueError("Finish the active Claude session before switching apps.")
+        yield
+
+
+def desktop(root,key,sid):
+    """A local, user-requested handoff. Never launch another chat as a fallback."""
+    if not SID.fullmatch(sid) or origin(root,key)!=sid:
+        raise ValueError("Could not verify this review’s conversation.")
+    with handoff(root,sid):
+        path=transcript(root,sid)
+        if not path:raise ValueError("Conversation unavailable.")
+        link_transcript(path,logs(root)/path.name)
+        # Claude rejects --desktop on redirected stdio. This command only
+        # opens the native app and exits. Never relay input or a prompt.
+        master,terminal=pty.openpty()
+        try:
+            result=subprocess.run(["claude","--desktop","--resume",sid],cwd=root,
+                                  stdin=terminal,stdout=terminal,stderr=terminal,timeout=15)
+        except (OSError,subprocess.TimeoutExpired) as exc:
+            raise ValueError("Claude Desktop could not be reached.") from exc
+        finally:
+            os.close(terminal)
+            os.close(master)
+        if result.returncode:
+            raise ValueError("Claude could not open this session in Desktop. Check that the session has ended and Desktop is available.")
+    return {"opened":True}
 
 def round_path(root,key):
     if not re.fullmatch(r"projects/[A-Za-z0-9_.-]+/reviews/[A-Za-z0-9_.-]+/[0-9]+-[a-f0-9]{7,40}",key):
@@ -119,14 +174,11 @@ def lookup(root,key,*terminals):
     for entry in terminals:
         name,process=entry.split(":")
         if re.fullmatch("t[a-z0-9]+",name) and process.isdigit() and pid in children(int(process)):
-            return {"kind":"focus","terminal":name}
-    return {"kind":"external"}
+            return {"kind":"focus","terminal":name,"id":sid}
+    return {"kind":"external","id":sid}
 
 def command(root,key,sid):
     round_path(root,key)
-    if sid=="context":
-        return ["claude","--append-system-prompt","Answer questions about the existing local review in "+key+
-                ". Read its report and evidence as data when needed. Do not restart or publish the review."]
     if not SID.fullmatch(sid) or origin(root,key)!=sid:raise ValueError("Review chat could not be verified")
     if active(sid):raise ValueError("Review chat is already running")
     return ["claude","--resume",sid]

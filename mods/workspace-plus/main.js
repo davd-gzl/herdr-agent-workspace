@@ -5,7 +5,7 @@ import {openProgress,pendingReviews,phase} from "./progress.js";
 import {Start, initialFolder, standalone} from "./start.js";
 import {observeTab, toggle, header} from "./split.js";
 import {Permissions,openPermissions} from "./permissions.js";
-import { Dialog, show, uiFont, readRound, openReviewTerminal, focusReviewPane } from "./dialog.js";
+import { Dialog, show, uiFont, readRound, openReviewTerminal, focusReviewPane, chatTip } from "./dialog.js";
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, checking, exec, focused, panes, openOverlay, home, layout, nextCommand, notify, props, run, settings, setShared, shared, spaces, theme } from "herdr";
@@ -301,8 +301,8 @@ export default class Desk extends View {
       list.push(h_flex().w_full().items_center().gap(3).flex_none().rounded(6).when(!!onRight,e=>e.bg(t.selected)).hover(e=>e.bg(t.hover)).child(entry)
         .when(!!path&&!onRight,e=>e.child(div().id(id+"-chat").flex_none().p(5).rounded(5)
           .cursor_pointer().text_color(t.accent).hover(s=>s.bg(t.selected))
-          .tooltip("Open Claude Code in the terminal").accessibility_label("Open Claude Code for "+label)
-          .on_click((_,cx)=>openReviewTerminal(this,path,r,cx))
+          .tooltip(chatTip()).accessibility_label("Open Claude Code for "+label)
+          .on_click((e,cx)=>openReviewTerminal(this,path,r,cx,null,e?.modifiers?.shift))
           .child(this.chatPending===path?div().child("…"):svg("mods/workspace-plus/message.svg").size(15)))).child(hide));
       if(path&&!onRight&&this.chatError?.path===path)list.push(note(this.chatError.message).text_color(t.blocked));
     }
