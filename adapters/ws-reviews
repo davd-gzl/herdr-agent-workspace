@@ -7,6 +7,14 @@ os.chdir(root)
 here=Path(__file__).resolve().parent
 argv=sys.argv[1:]
 reader=here/"round.mjs"
+def review_rates():
+    # Pass only unit prices, never the workspace file or linked worktree config.
+    try:
+        rates=json.loads((root/"workspace.json").read_bytes())["rates"]["review_per_million"]
+        return {model:{k:v for k,v in rate.items() if k in ("in","out","read","write") and type(v) in (int,float) and 0<=v<1e6}
+                for model,rate in rates.items() if isinstance(rate,dict)}
+    except (OSError,KeyError,ValueError,TypeError,AttributeError):
+        return {}
 def read(*args,tree=root):
     # Resolve one trusted reader before restricting Node. A missing directory
     # cannot be probed under Node's file permissions. Never load from a linked tree.
@@ -15,7 +23,8 @@ def read(*args,tree=root):
     if not module:sys.exit("Missing review reader. Install the workspace review adapter.")
     allowed=(here/"findings.mjs",reader,module.parent,tree/"projects")
     cmd=["/usr/bin/node","--permission",*[f"--allow-fs-read={p}" for p in allowed],str(reader),*args]
-    return subprocess.check_output(cmd,text=True,env=dict(os.environ,WS_REVIEW_TREE=str(tree),WS_REVIEW_READER=str(module)))
+    return subprocess.check_output(cmd,text=True,env=dict(os.environ,WS_REVIEW_TREE=str(tree),WS_REVIEW_READER=str(module),
+                                   WS_REVIEW_RATES=json.dumps(review_rates() if len(args)==1 else {})))
 def matching_setup(key,root=root):
     # Accept only an exact current round with its own matching setup, never a nearby re-review.
     import re

@@ -78,6 +78,12 @@ delete state["workspace.sandboxes"];
   assert.equal(list[0].path,"one");
   publishReviews([first],[]);
   assert.deepEqual(kv["workspace.reviewOwners"],{r:"split"});
+  assert.equal(kv["workspace.reviewLinks"].r.path,"one");
+  publishReviews([first,second],[]);
+  assert.deepEqual(kv["workspace.reviewLinks"],{});
+  publishReviews([{...first,active:false,time:1},{...second,active:false,time:2}],[]);
+  assert.equal(kv["workspace.reviewLinks"].r.path,"two");
+  assert.equal(kv["workspace.reviewLinks"].n,undefined);
   const tabsJS=read("workspace-tabs/main.js");
   const label=new Function("shared",tabsJS.slice(tabsJS.indexOf("const clean ="),tabsJS.indexOf("function inkOn"))+
     ";return label")(testApi.shared);
@@ -105,6 +111,16 @@ state["workspace.activeReviews"].push({name:ref,path:"two"});
 assert.equal(chatRound(),null);
 state["workspace.activeReviews"]=[];
 assert.equal(chatRound(),null);
+state["workspace.reviewLinks"]={t1:{tab:"chat",ref,path:"completed"}};
+assert.equal(chatRound(),"completed");
+state["workspace.reviewReturn.chat.t1"]={path:"selected-round",ref};
+assert.equal(chatRound(),"selected-round");
+assert.equal(chatRound({owner_tab:"chat",terminal:"t2"}),null);
+state["workspace.info.t1"]={topic:"Fix · owner/repo#99"};
+assert.equal(chatRound(),null);
+delete state["workspace.reviewReturn.chat.t1"];
+delete state["workspace.reviewLinks"];
+state["workspace.info.t1"]={topic:name};
 
 const panel=load("review-panel");
 let reads=[],round,task;
@@ -161,6 +177,22 @@ assert.equal(pane.detail.path,round[0].path);
 assert.equal(state["workspace.reviewPanel"].path,round[0].path);
 assert.equal(matching(round,{run:"removed"}).length,0);
 const dialog=load("coverage")+"\n"+load("dialog");
+{
+  const {findingReport,taskName,foundBy}=new Function(dialog+";return {findingReport,taskName,foundBy}")();
+  const header="# Findings in posting order, from round assemble: 3 findings";
+  const issue="State: CONFIRMED, band: Warning, angle: \nTL;DR: Data is stale\nCheck: Retry\nEvidence: how: trace";
+  const raw=header+"\n\n## Body\n- Warning: one.js:2\n  "+issue.replaceAll("\n","\n  ")+
+    "\n\n## lib/two.ts:28 [gh](https://github.com/demo/example/blob/main/lib/two.ts#L28)\n"+issue+"\n\n"+issue+"\nArtifact: tests/log.txt";
+  const report=findingReport(raw);
+  assert.deepEqual(report.records.map(f=>[f.file,f.line,f.placement]),[["one.js",2,"Body"],["lib/two.ts",28,"Inline"],["lib/two.ts",28,"Inline"]]);
+  assert.deepEqual(report.records[2].fields.at(-1),["Artifact","tests/log.txt"]);
+  assert.equal(findingReport(raw.replace("TL;DR:","Other:")),null);
+  assert.equal(findingReport("## Manual notes\nText"),null);
+  for(const [slot,name] of [["A","A"],["B","B"],["AB:xf","A+B"]]){
+    assert.equal(taskName({kind:"find",slot,topicTitle:"Retry"},{}),name+" · Retry");
+  }
+  assert.deepEqual(foundBy({reporters:[{model:"x",role:"find",slot:"AB"},{model:"y",role:"reflect"}]}),["x · Finder A+B","y · Reflect"]);
+}
 const {Dialog,judgeInfo,scanTitle}=new Function(dialog+";return {Dialog,judgeInfo,scanTitle}")();
 // A review can exist before the runner log and before a Herdr space exists.
 const clicks=new Map(),openedPages=[],copy=[];
@@ -179,6 +211,29 @@ const terminalClicks=[];
 const ui={...api,chatTip:()=>"Open",openReviewTerminal:(_,path)=>terminalClicks.push(path),sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
   h_flex:widget,v_flex:widget,div:widget,svg:widget,settings:()=>({}),phase};
 const Desk=new Function(...Object.keys(ui),load("main").replace("default class","class")+";return Desk")(...Object.values(ui));
+// The button belongs to the linked pane. The terminal view uses the same
+// action in the toolbar, without a second copy while chat is visible.
+{
+  const linked={tab:"split",terminal:"a",pane:"left",app:"claude-code",status:"idle",focused:true};
+  const neighbor={tab:"split",terminal:"b",pane:"right",app:"codex",status:"idle"};
+  const paths=[],kv={"workspace.reviewLinks":{a:{tab:"split",ref,path:"completed"}}};
+  let chat=true;
+  const local={...ui,shared:k=>kv[k],panes:()=>[linked,neighbor],spaces:()=>[{active:true,tabs:[{id:"split",active:true}]}],
+    theme:()=>({}),standalone:()=>false,observeTab:()=>({chat,available:true}),image:widget,show:(...args)=>paths.push(args)};
+  local.header=new Function(...Object.keys(local),load("split")+";return header")(...Object.values(local));
+  const View=new Function(...Object.keys(local),load("main").replace("default class","class")+";return Desk")(...Object.values(local));
+  for(const p of [neighbor,linked]){
+    Object.assign(new View(),{header:{owner_tab:p.tab,owner_pane:p.pane,terminal:p.terminal}}).content({});
+  }
+  assert(!clicks.has("open-review-right"));
+  clicks.get("open-review-left")({},{stop_propagation(){}});
+  new View().toolbar({},{});
+  assert(!clicks.has("tool-open-review"));
+  chat=false;
+  new View().toolbar({},{});
+  clicks.get("tool-open-review")();
+  assert.deepEqual(paths,[["detail","completed"],["detail","completed"]]);
+}
 new Desk().reviewRows({},[{...early,title:"fix(core): handle missing values",active:false}],[],widget);
 clicks.get("review-0")();
 clicks.get("review-0-chat")();
@@ -290,6 +345,7 @@ assert.deepEqual(reviewList({list:[]},[early],"",7,9*86400000),[]);
   assert.deepEqual(calls.slice(before),[["pane.zoom",{pane:"p2"}],["pane.focus",{pane:"p1"}]]);
   assert.deepEqual(closed.splice(0),["review","history"]);
   assert.deepEqual(state["workspace.tabViews"],{review:"main",other:"chat"});
+  assert.deepEqual(state["workspace.reviewReturn.review.t1"],{path:"early/linked",ref:"owner/repo#7"});
   assert.equal(state["workspace.focusChat"],undefined);
   assert.equal(state["workspace.preparePost"],undefined);
   options.terminal="t9";

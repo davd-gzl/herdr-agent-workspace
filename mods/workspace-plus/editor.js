@@ -6,7 +6,6 @@ const stages=[
   ["orchestrator","Lead","Coordinates the review. Plan and Draft follow this model unless changed."],
   ["review_planner","Plan","Sizes the change and identifies the guarantees to check."],
   ["review_finder","Finder","Reads each bundle and proposes findings."],
-  ["review_content_finder","Docs & Pages","Checks written claims and rendered pages.","review_finder"],
   ["review_reflector","Reflect","Groups findings and checks for missed cases.","review_verifier"],
   ["review_verifier","Judge","Checks grouped findings. Critical batches use the runner’s critical effort."],
   ["review_drafter","Draft","Writes the review report after verification."]
@@ -309,7 +308,6 @@ export class ReviewEditor{
     const separate=pinned||this.showLeadStages;
     for(const [key,label,desc,parent] of stages){
       if(!separate&&(key==="review_planner"||key==="review_drafter"))continue;
-      if(key==="review_content_finder"&&o.scope!=="full")continue;
       const m=a(key),def=assignment(cfg,base,key),edited=!eq(m,def);
       const needsLead=key==="orchestrator"&&missingLead;
       const upper=key==="review_drafter"||key==="review_verifier"||key==="review_reflector";
@@ -319,7 +317,7 @@ export class ReviewEditor{
       const options=models(key);
       if(!from.key&&key!=="orchestrator")options.unshift(["inherit","Use session",""]);
       else if(o.stages?.[key]&&!cfg.plans[o.profile||""]?.[key]&&(parent||lead(key)&&key!=="orchestrator"))
-        options.unshift(["inherit","Follow "+(key==="review_content_finder"?"Finder":key==="review_reflector"?"Judge":"Lead"),""]);
+        options.unshift(["inherit","Follow "+(key==="review_reflector"?"Judge":"Lead"),""]);
       const ink=needsLead?t.blocked:edited?t.accent:t.foreground;
       const sharedLead=key==="orchestrator"&&!pinned;
       const stage=sharedLead?text(separate?"▾  Lead":"▸  Plan + Draft").font_bold()
@@ -411,7 +409,7 @@ export class ReviewEditor{
     const right=v_flex().flex_1().h_full().min_w(0).min_h(0).gap(7);
     right.child(group("page","",["Coverage","Advanced"],this.page,(v,cx)=>{this.page=v;this.menu=null;cx.notify();})).child(rule());
     const body=scroll("review-"+this.page).gap(6);
-    const coverage={lean:"Critical issues and warnings only.",normal:"Checks the diff and keeps all finding types.",full:"Includes written claims and page checks."};
+    const coverage={lean:"Critical issues and warnings only.",normal:"Checks the diff and keeps all finding types.",full:"Existing finders also check craft, written claims and rendered pages."};
     const description=coverage[o.scope]||"The planner sets scope and focus from the diff.";
     const focus=o.width&&Number.isFinite(size)?" About "+size+" lines per bundle.":"";
     if(this.page==="Coverage"){

@@ -152,7 +152,7 @@ export class ReviewPanel {
     body.child(reference(ref))
       .child(line().px(5).child(div().flex_1().min_w(0).font_semibold().line_height("17px").child((r.title||"").replaceAll("\x60",""))))
       .child(label([status,duration(r.span),
-        r.recordedUSD?"$"+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":""):""].filter(Boolean).join(" · "),color).px(5).py(2));
+        r.recordedUSD?(r.recordedUSD.estimated?"≈$":"$")+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":""):""].filter(Boolean).join(" · "),color).px(5).py(2));
     if(r.status==="Needs decision"){
       const plan=r.documents?.["plan.md"];
       const choice=decisionChoices(plan);

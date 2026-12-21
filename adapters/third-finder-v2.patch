@@ -110,9 +110,7 @@
 +const PACKED = BUNDLES.filter(() => CODE_ON && !CLAIMS_ALONE).flatMap(u => slotsOf(u).map(({ slot, xf, third }) => ({ kind: 'code', slot, third, bundle: u, group: bundleName(u), xf, bounds: checksBounds(u, slot),
    framing: `${FRAMING[slot]}${checksBounds(u, slot) ? ` ${BOUND_JOB}` : ''}`,
    cells: [{ angle: slot, files: u.files }], lines: u.code_lines })))
-@@ -421,4 +426,5 @@
-   const cat = readsCatalog(f) && ALLOWED('catalog') && SECTIONS.some(s => (s.files || []).some(x => files.includes(x)))
-   const angles = [...SLOT_ANGLES[f.slot], ...(f.bounds ? ['bounds'] : []), ...(cat ? ['catalog'] : []), ...(walksCraft(f) ? ['craft'] : [])].join('+')
+@@ -423,2 +428,3 @@
 +  if (f.third) return `third-${f.slot}-${angles}`
    return f.xf ? `${String(XF).split(/[-_]/)[0]}-${f.slot}-${angles}` : `${f.slot}-${angles}`
  }

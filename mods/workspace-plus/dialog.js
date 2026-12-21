@@ -63,6 +63,7 @@ async function openTerminalTab(command,args,compose){
   const result=JSON.parse(reply.stdout);
   if(reply.code||result.error||!result.tab)throw Error();
   reviewView(result.tab,compose);
+  return result.tab;
 }
 
 async function resumeReview(info,r,compose){
@@ -73,8 +74,8 @@ async function resumeReview(info,r,compose){
   const space=local()||spaces().find(s=>!s.machine&&s.folder===folder);
   const argv=[session(),"start","--id-env","HC_TERMINAL_ID","claude","review-chat",info.key,info.id];
   if(folder!==root())argv.unshift("/usr/bin/env","WS_ROOT="+folder);
-  if(space)await openTerminalTab("tab.new",{space:space.id,folder,name,argv},compose);
-  else await openTerminalTab("space.new",{machine:"",folder,tab:name,argv},compose);
+  if(space)return openTerminalTab("tab.new",{space:space.id,folder,name,argv},compose);
+  return openTerminalTab("space.new",{machine:"",folder,tab:name,argv},compose);
 }
 
 export function chatTip(){return "Open in Herdr · Shift-click to continue a closed session in Claude Desktop";}
@@ -114,11 +115,17 @@ export function openReviewTerminal(owner,path,review,cx,post=null,desktop=false)
       }
       if(owner.p?.screen==="detail"&&owner.path!==path)return;
       if(draft)setShared("workspace.preparePost",draft);
+      let tab;
       if(info.kind==="focus"){
         const target=panes().find(p=>p.terminal===info.terminal);
-        if(target)focusReviewPane(target,!!post);
-        else await openTerminalTab("terminal.keep",{terminal:info.terminal,place:"tab"},!!post);
-      }else await resumeReview(info,review,!!post);
+        if(target){tab=target.tab;focusReviewPane(target,!!post);}
+        else tab=await openTerminalTab("terminal.keep",{terminal:info.terminal,place:"tab"},!!post);
+      }else tab=await resumeReview(info,review,!!post);
+      // Remember the selected round even when the resumed tab has a custom
+      // title. Do not bind the other panes in a split to this conversation.
+      const terminal=info.terminal||panes().find(p=>p.tab===tab)?.terminal;
+      const ref=review.target?.repo?review.target.repo+"#"+review.target.number:review.name;
+      if(tab&&path)setShared("workspace.reviewReturn."+tab+"."+(terminal||"single"),{path,ref});
       if(owner.p?.screen==="detail"){
         closeOverlay(owner.p.overlay);
         if(owner.p.historyOverlay!=null)closeOverlay(owner.p.historyOverlay);
@@ -259,20 +266,26 @@ function evidence(value,compact=false){
     for(const [key,val] of Object.entries(value))box.child(field(key,typeof val==="object"?JSON.stringify(val,null,2):val));
     return box;
   }
-  const labels={how:"Method",where:"Environment",tried:"Test setup",head:"PR head",base:"Base",fix:"With fix",fixed:"With fix",control:"Control",observed:"Observed",expected:"Expected",result:"Result",before:"Before",after:"After",command:"Command"};
-  const chunks=String(value).split(/(?:^|;\s*|\n+)(?=(?:how|where|tried|head|base|control|fix|fixed|result|expected|observed|before|after|command):\s)/i).filter(Boolean);
+  const labels={how:"Method",where:"Environment",who:"Judges",tried:"Test setup",head:"PR head",base:"Base",fix:"With fix",fixed:"With fix",control:"Control",observed:"Observed",expected:"Expected",result:"Result",before:"Before",after:"After",command:"Command"};
+  const chunks=String(value).split(/(?:^|;\s*|\n+)(?=(?:how|where|who|tried|head|base|control|fix|fixed|result|expected|observed|before|after|command):\s)/i).filter(Boolean);
   const setup=[],results=[];
   for(const chunk of chunks){
     const match=chunk.match(/^([a-z]+):\s*/i);
     const key=match?.[1].toLowerCase(),name=labels[key];
     const v=name?chunk.slice(match[0].length):chunk;
-    if(["how","where","tried","command"].includes(key))setup.push([name,v]);
+    if(["how","where","who","tried","command"].includes(key))setup.push([name,key==="who"?v.replace(/ judges?$/,""):v]);
     else{
       const [main,...controls]=v.split(/,\s+control\s+(?=\w+=)/i);
       results.push([name||"Evidence",main],...controls.map(val=>["Control",val]));
     }
   }
   const t=theme();
+  const head=results.find(([key])=>key==="PR head");
+  const base=results.find(([key])=>key==="Base");
+  if(head&&base&&head[1]===base[1]){
+    head[0]="Head & base";
+    results.splice(results.indexOf(base),1);
+  }
   for(const [label,v] of results){
     const parts=v.split(/\s+(?=\w+=[\d.-]+(?:\s|,|$))/);
     const status=parts.filter(x=>/^\w+=[\d.-]+,?$/.test(x));
@@ -282,7 +295,97 @@ function evidence(value,compact=false){
     if(details.length)row.child(field(status.length?"":label,details.join(" "),compact));
     box.child(row);
   }
-  for(const [label,v] of setup)box.child(field(label,v.replace(/\. (?=[A-Z][a-z]+\s)/g,".\n")));
+  for(const [label,v] of setup)box.child(field(label,v.replace(/\. (?=[A-Z][a-z]+\s)/g,".\n"),compact));
+  return box;
+}
+// The runner writes a bullet per body finding, then one heading per inline
+// anchor. Keep the original for any other format and for exact copy/paste.
+function findingReport(markdown){
+  const [intro,...parts]=markdown.trim().replace(/\r\n/g,"\n").split(/\n(?=## |- )/);
+  if(!/^# Findings in posting order,/.test(intro))return null;
+  const records=[];
+  for(const part of parts){
+    if(part.trim()==="## Body")continue;
+    const [header,...lines]=part.trim().split("\n");
+    const link=header.match(/^(## |- [^:]+: )(.+?):(\d+)(?: \[gh\]\((https:\/\/github\.com\/[^\s)]+)\))?(.*)$/);
+    if(!link)return null;
+    // Several findings can share one inline anchor.
+    for(const block of lines.join("\n").trim().split(/\n(?=[ \t]*State: )/)){
+      if(!block.trim())continue;
+      const record=reportRecord(block,link);
+      if(!record)return null;
+      records.push(record);
+    }
+  }
+  return records.length?{intro,records}:null;
+}
+function reportRecord(block,link){
+    const fields=[];
+    for(const line of block.trim().split("\n")){
+      const pair=line.trim().match(/^([A-Za-z][A-Za-z ;_-]{0,28}):\s*(.*)$/);
+      if(pair)fields.push(pair.slice(1));
+      else if(fields.length)fields.at(-1)[1]+="\n"+line.trim();
+      else if(line.trim())return null;
+    }
+    const state=fields.find(([k])=>k==="State")?.[1].match(/^([^,]+), band: (.*?), angle:\s*(.*)$/);
+    const summary=fields.find(([k])=>k==="TL;DR")?.[1];
+    if(!state||!summary||fields.filter(([k])=>k==="State"||k==="TL;DR").length!==2)return null;
+    return {file:link[2],line:Number(link[3]),url:link[4],placement:link[1]==="## "?"Inline":"Body",note:link[5],
+      state:state[1],band:state[2],angle:state[3],summary,fields:fields.filter(([k])=>k!=="State"&&k!=="TL;DR")};
+}
+function reportRows(content,view,report,t){
+  for(const [i,f] of report.records.entries()){
+    const id="report-"+i;
+    const format=(key,val)=>val.includes("\x60")?prose(id+"-"+key,val,t,view):paragraph(val);
+    const meta=line().flex_wrap().gap(9).child(text(f.band).font_bold())
+      .child(text(f.state.toLowerCase()).font_semibold().text_color(f.state==="CONFIRMED"?green():t.muted))
+      .child(locationLink(text(f.file.split("/").pop()+":"+f.line),view,id,f.file,f.line))
+      .child(muted(f.placement).tooltip(f.placement+f.note))
+      .when(!!f.url,e=>e.child(text("GitHub ↗").id(id+"-gh").cursor_pointer().text_color(t.accent).on_click((_,cx)=>cx.open_url(f.url))));
+    content.child(separator()).child(paragraph(f.summary).font_bold().text_size(15).line_height("21px")).child(meta);
+    const main=v_flex().min_w(0).gap(4),proof=v_flex().min_w(0).gap(4);
+    const wide=view.wide&&f.fields.some(([k])=>k==="Evidence");
+    for(const [key,val] of [["Angle",f.angle],...f.fields]){
+      if(!val)continue;
+      const box=key==="Evidence"||key==="Artifact"?proof:main;
+      box.child(text(key).font_bold().text_color(t.muted).pt(4));
+      if(key==="Evidence")box.child(evidence(val,true));
+      else if(key==="Details"){
+        const [details,...fix]=val.split(/\s+Fix: /);
+        box.child(format(key,details));
+        if(fix.length)box.child(text("Fix").font_bold().text_color(t.muted)).child(format("fix",fix.join(" Fix: ")));
+      }
+      else if(key==="Angle"&&val.includes(f.file+":")){
+        const [angle,n,...rest]=val.split(" at "+f.file+":");
+        if(!rest.length&&/^\d+$/.test(n))box.child(line().flex_wrap().child(paragraph(angle).flex_1())
+          .child(locationLink(text("L"+n),view,id+"-angle",f.file,Number(n))));
+        else box.child(paragraph(val));
+      }
+      else box.child(format(key,val));
+    }
+    content.child(wide?h_flex().items_start().w_full().flex_none().gap(14).pb(6)
+      .child(main.flex_1()).child(proof.w("40%").flex_none().border_l(1).border_color(t.border).pl(12)):
+      v_flex().w_full().flex_none().gap(4).child(main).child(proof));
+  }
+}
+function framing(slot){
+  const code=typeof slot==="string"&&slot.split(":")[0];
+  return code==="AB"?"A+B":code==="A"||code==="B"?code:"";
+}
+function foundBy(f){
+  const names=(f.reporters??[]).map(p=>{
+    const role=p.role==="find"?["Finder",framing(p.slot)].filter(Boolean).join(" "):stageTitle(p.role);
+    return [modelName(p.model),role].filter(Boolean).join(" · ");
+  });
+  return names.length?[...new Set(names)]:[f.finder].flat().filter(Boolean);
+}
+function shortLocation(file,n){
+  const name=(file||"").split("/").pop(),suffix=n?":"+n:"";
+  return (name.length+suffix.length>22?name.slice(0,6)+"…"+name.slice(-(15-suffix.length)):name)+suffix;
+}
+function credits(names){
+  const box=v_flex().min_w(0).gap(1);
+  for(const name of names)box.child(paragraph(name).text_size(12).line_height("16px").font_medium().text_color(theme().accent));
   return box;
 }
 function reading(r,f,owner){
@@ -293,7 +396,7 @@ function reading(r,f,owner){
   const body=v_flex().w_full().min_w(0).max_w(1060).gap(8).flex_none();
   body.child(paragraph(f.title).text_size(16).font_semibold().line_height("22px"));
   body.child(locationLink(paragraph([f.file,f.line].filter(Boolean).join(":")).text_color(t.muted),owner,"reading-"+f.index,f.file,f.line));
-  if(f.finder)body.child(field("Found by",Array.isArray(f.finder)?f.finder.join(", "):f.finder));
+  if(foundBy(f).length)body.child(field("Found by",foundBy(f).join("\n")));
   for(const [i,j] of f.judges.entries()){
     body.child(div().h(1).bg(t.border)).child(field("Judged by",[j.model||"Unknown model",j.batch,j.source,j.state===f.state?null:j.state].filter(Boolean).join(" · ")));
     for(const [key,val] of Object.entries({Summary:j.summary,Evidence:j.evidence,Refutation:j.refuted,Details:j.details,Fix:j.fix,Reproduction:j.proof})){
@@ -650,8 +753,9 @@ function configuration(r,content,view){
       .when(efforts,e=>e.child(cell("Effort",84))).when(counts,e=>e.child(cell("Agents",58,true))));
     for(const [i,entry] of items.entries()){
       const item={...entry,...entry.run},key=name+"-"+i;
-      const title=item.stage||item.kind||item.bundle||item.id||item.label||String(i+1);
+      const title=[name==="Finders"&&framing(item.slot),item.stage||item.kind||item.bundle||item.id||item.label||String(i+1)].filter(Boolean).join(" · ");
       const fields=Object.entries(item).filter(([k,v])=>v!=null&&String(v)!==""&&k!=="run"&&
+        !(name==="Finders"&&k==="slot"&&framing(v))&&
         !(models&&["stage","kind","model","harness","effort","count","bundle"].includes(k)));
       const open=!view.foldedSettings?.has(key);
       const row=fields.length?dataRow(key,(_,cx)=>{
@@ -800,11 +904,12 @@ export function stageGroups(r) {
 }
 
 export function taskName(s,r){
-  if(s.topicTitle)return s.topicTitle;
   if(stageTitle(s.kind)==="Find"){
-    const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label?.split("@")[0]);
-    if(finder?.bundle)return [finder.bundle,s.files?.length?s.files.length+(s.files.length===1?" file":" files"):""].filter(Boolean).join(" · ");
+    const finder=r.config?.finders?.find(f=>f.label===s.label || f.label===s.label?.split("@")[0]);
+    const slot=framing(s.slot||finder?.slot);
+    if(slot||finder?.bundle||s.topicTitle)return [slot,s.topicTitle||finder?.bundle||s.name,!s.topicTitle&&s.files?.length?s.files.length+(s.files.length===1?" file":" files"):""].filter(Boolean).join(" · ");
   }
+  if(s.topicTitle)return s.topicTitle;
   const name=s.name??"";
   if(name&&![s.kind,s.kind+"ing","Planning","Design judge"].some(x=>x.toLowerCase()===name.toLowerCase()))return name;
   return {Plan:"Set the review scope",Design:"Assess the proposed change",Reflect:"Look for missed issues",Draft:"Write the review comment"}[stageTitle(s.kind)]||"";
@@ -1204,7 +1309,7 @@ export function sessionDetails(data){
 }
 function displayedColumns(stages,compact){
   const measured=stages.filter(s=>s.state!=="cached");
-  return [...(compact?[]:tokenColumns),["cost","Cost",54],["elapsed_ms","Elapsed",68]].filter(([field])=>
+  return [...(compact?[]:tokenColumns),["cost","Cost",measured.some(s=>s.estimate)?72:54],["elapsed_ms","Elapsed",68]].filter(([field])=>
     measured.some(s=>field==="elapsed_ms"?elapsed(s)!=="—":Number.isFinite(s[field])));
 }
 function activity(events){
@@ -1825,7 +1930,7 @@ export class Dialog {
           .id("round-history").cursor_pointer().hover(s=>s.text_color(t.accent)).tooltip("Review history · "+r.round)
           .on_click(()=>show("archive",r.target?r.target.repo+"#"+r.target.number:r.project))))
         .child(fill())
-        .when(!!r.recordedUSD,e=>e.child(muted("$"+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":" recorded")).tooltip(r.recordedUSD.priced+" of "+r.recordedUSD.total+" calls reported cost · excludes cached calls")))
+        .when(!!r.recordedUSD,e=>e.child(muted((r.recordedUSD.estimated?"≈$":"$")+r.recordedUSD.amount.toFixed(2)+(r.recordedUSD.priced<r.recordedUSD.total?" partial":r.recordedUSD.estimated?" estimated":" recorded")).tooltip(r.recordedUSD.priced+" of "+r.recordedUSD.total+" calls priced · "+(r.recordedUSD.estimated||0)+" estimated · excludes reused results")))
         .child(text(r.fix?.verdict?"Local verdict · "+r.fix.verdict:r.fix&&r.status==="finished"?"Review complete":r.status==="Needs decision"&&r.files.includes("design-comment.md")?"Design decision needed":r.status==="report"?"Report saved":r.status,13)
         .font_bold().text_color(r.fix?.verdict==="APPROVE"?green():r.fix?.verdict==="REQUEST CHANGES"||["Needs decision","failed","stopped"].includes(r.status)?t.blocked:
           r.active||r.status==="running"?t.accent:r.status==="report"?green():t.foreground)
@@ -1884,7 +1989,7 @@ export class Dialog {
         .when(showStage,e=>e.child(cell("Stage",62)))
         .child(fill().pl(15).child(text(this.filter?.title==="Judge"?"Files":"Task")))
         .when(counts&&wide,e=>e.child(cell("Judged",53,true)))
-        .when(models,e=>e.child(cell("Model · effort",144).pl(7)))
+        .when(models,e=>e.child(cell("Model · effort",183).pl(7)))
         .when(chart,e=>e.child(cell(r.documents?"Saved":"Timeline",112)));
       for(const [field,label,width] of columns){
         const name=field==="input_tokens"?"Tokens in":label;
@@ -1922,7 +2027,7 @@ export class Dialog {
         const taskBox=v_flex().flex_1().min_w(0);
         const name=line().gap(5).min_w(0)
           .child(s.topicTitle?fill().child(paragraph(task).font_semibold()):
-            cell(task||"Details",null,false,[task,s.label].filter(Boolean).join(" · ")).font_semibold());
+            cell(task||"Details",null,false,[task,s.slot&&"A checks changed code · B follows effects beyond the diff",s.label].filter(Boolean).join(" · ")).font_semibold());
         if(s.state!=="done" && !(status==="Running" && judge?.current))
           name.child(text(status,11.5).text_color(ink).font_semibold());
         taskBox.child(name);
@@ -1943,14 +2048,15 @@ export class Dialog {
           .when(showStage,e=>e.child(cell(stageTitle(s.kind),62)))
           .child(text(this.selected===s.label?"▾":"▸").text_color(t.accent)).child(taskBox)
           .when(counts&&wide,e=>e.child(cell(judge&&judge.count!=="—"?judge.count.replace(" judged",""):"",53,true,judge?.workload)))
-          .when(models,e=>e.child(modelLine(model).w(144).pl(7)))
+          .when(models,e=>e.child(modelLine(model).w(183).pl(7)))
           .when(chart,e=>e.child(s.state==="cached"?cell("",112):r.documents?cell(s.saved?stamp(s.saved):"",112):this.timeline(s,r,t)));
         for(const [field,label,width] of columns){
           const number=s[field];
           const time=field==="elapsed_ms";
           const value=s.state==="cached"?"":time?(this.error&&s.state==="running"?"":elapsed(s)):
-            !Number.isFinite(number)?"":field==="cost"?"$"+number.toFixed(2):tokens(number);
-          const hint=field.endsWith("_tokens")&&value?tokenTip(label,number):value;
+            !Number.isFinite(number)?"":field==="cost"?(s.estimate?"≈$":"$")+number.toFixed(number>0&&number<0.1?3:2):tokens(number);
+          const hint=field==="cost"&&s.estimate&&value?"Estimated $"+number.toFixed(6)+" · "+s.estimate.source+" rates per million · input $"+s.estimate.input+" · cache read $"+s.estimate.read+" · output $"+s.estimate.output:
+            field.endsWith("_tokens")&&value?tokenTip(label,number):value;
           row.child(cell(value==="—"?"":value,width,true,hint).when(!!value&&!time,e=>e.font_semibold()));
         }
         content.child(row);
@@ -1984,28 +2090,42 @@ export class Dialog {
       const findings=orderedFindings(r.findings);
       if(findings.length)content.child(outcomes(r,this));
       if(!r.findings.length)content.child(muted("No structured verdicts. See Files for the original report."));
+      const byColumn=this.wide&&findings.some(f=>foundBy(f).length);
+      const mixed=new Set(findings.map(f=>f.state)).size>1;
       if(findings.length)content.child(tableHead().child(cell("#",42)).child(cell("Finding"))
-        .when(this.wide,e=>e.child(cell("Location",170))).child(cell("Severity",91)).child(cell("Verdict",84)));
+        .when(byColumn,e=>e.child(cell("Found by",203)))
+        .when(this.wide,e=>e.child(cell("Location",170))).child(cell("Severity",91)).when(mixed,e=>e.child(cell("Verdict",84))));
       for(const f of findings) {
         if(this.state && this.state!=="All" && this.state!==f.state)continue;
         const full=[f.file,f.line].filter(Boolean).join(":");
         const ink=f.state==="CONFIRMED"?green():f.state==="REFUTED"?t.muted:t.accent;
         content.child(dataRow("finding-"+f.index,(_,cx)=>{closeSource(this);this.item=f.index;cx.notify();})
           .child(cell("›  "+f.index,42).font_bold().text_color(t.accent))
-          .child(this.wide?cell(f.title).text_size(13):v_flex().flex_1().min_w(0)
-            .child(paragraph(f.title).text_size(13))
-            .when(!!full,e=>e.child(locationLink(paragraph(full).text_size(12),this,"file-"+f.index,f.file,f.line))))
-          .when(this.wide,e=>e.child(locationLink(cell(full.split("/").pop(),170,false,full),this,"file-"+f.index,f.file,f.line)))
+          .child(v_flex().flex_1().min_w(0)
+            .child(paragraph(f.title).text_size(13).font_medium())
+            .when(!this.wide&&!!full,e=>e.child(locationLink(paragraph(full).text_size(12),this,"file-"+f.index,f.file,f.line)))
+            .when(!byColumn&&foundBy(f).length,e=>e.child(credits(["Found by "+foundBy(f).join(" and ")]))))
+          .when(byColumn,e=>e.child(credits(foundBy(f)).w(203).flex_none()))
+          .when(this.wide,e=>e.child(locationLink(cell(shortLocation(f.file,f.line),170,false,full),this,"file-"+f.index,f.file,f.line)))
           .child(cell(f.band||"—",91).when(/critical|warning/i.test(f.band),e=>e.font_bold()))
-          .child(cell(f.state.toLowerCase(),84).text_color(ink).font_semibold()));
+          .when(mixed,e=>e.child(cell(f.state.toLowerCase(),84).text_color(ink).font_semibold())));
       }
     } else if(this.page==="Configuration") {
       content.child(line().child(heading("Review settings")).child(fill())
         .child(button("activity","Agent activity",(_,cx)=>this.select("Workflow",cx))));
       configuration(r,content,this);
     } else if(this.file) {
-      content.child(line().child(text(this.file).font_semibold())
-        .child(fill()).child(this.postButtons(this.file,this.body)));
+      const report=this.file==="findings.md"&&this.body&&findingReport(this.body);
+      const original=this.original===this.file;
+      const header=line().child(text(this.file).font_semibold());
+      if(report)header.child(muted(report.records.length+" in posting order").tooltip(report.intro))
+        .child(button("original",original?"Formatted":"Original",(_,cx)=>{this.original=original?null:this.file;cx.notify();}));
+      content.child(header.child(fill()).child(this.postButtons(this.file,this.body)));
+      if(report){
+        if(original)content.child(paragraph(this.body));
+        else reportRows(content,this,report,t);
+        return panel.child(content);
+      }
       let body=this.body;
       if(draftFile(this.file)&&body){
         const draft=draftParts(body);

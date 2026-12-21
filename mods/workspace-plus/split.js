@@ -332,7 +332,7 @@ function usageCard(p,t,info,width,details){
   if(ctx)meters.child(div().text_color(t.foreground).font_semibold().child(ctx.label).tooltip(ctx.hint));
   return meters;
 }
-export function header(meta,t,owner){
+export function header(meta,t,owner,openReview){
   const p=sessionPane(panes().find(p=>p.tab===meta.owner_tab && p.pane===meta.owner_pane && p.terminal===meta.terminal));
   if(!p)return div();
   const space=spaces().find(s=>s.active),title=space?.tabs.find(tab=>tab.id===p.tab);
@@ -385,6 +385,13 @@ export function header(meta,t,owner){
     .when(p.status!=="idle",el=>el.child(div().text_color(p.status==="blocked"?t.blocked:t.muted).text_size(11.5).child(state)));
   const controls=h_flex().id("pane-tools-"+pane).w_full().h(24).pr(8).gap(5).flex_none()
     .bg(t.background).items_center().justify_end()
+    .when(!!openReview,el=>el.child(h_flex().id("open-review-"+pane).ml(6).px(5).h(21).gap(5).items_center()
+      .cursor_pointer().rounded(4).text_color(t.accent).hover(s=>s.bg(t.hover))
+      .tooltip("Open review").accessibility_label("Open review")
+      .on_click((_,cx)=>{cx.stop_propagation();openReview();})
+      .child(svg("mods/workspace-chrome/layers.svg").size(13))
+      .when(width>=250,b=>b.child(div().font_semibold().child("Open review"))))
+      .child(div().flex_1()))
     .when(!!owner.hovered,el=>el
       .child(button("ph-r-"+pane,"split-right","Split right","pane.split",{direction:"right",pane}))
       .child(button("ph-d-"+pane,"split-down","Split below","pane.split",{direction:"down",pane}))

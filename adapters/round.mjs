@@ -1,4 +1,4 @@
-import { findings, judgeCounts } from "./findings.mjs";
+import { findings, judgeCounts, attributeFindings } from "./findings.mjs";
 // Reuse the existing local Paseo reader, without the daemon or GitHub lookup.
 import { pathToFileURL } from "node:url";
 import path from "node:path";
@@ -9,6 +9,46 @@ const reader=process.env.WS_REVIEW_READER?pathToFileURL(process.env.WS_REVIEW_RE
   fs.existsSync(localReader)?localReader:pathToFileURL(path.join(process.cwd(),"tools/paseo-plugin/server/rounds.ts"));
 const {findRounds, summarise, readRoundFile} = await import(reader);
 const [key, file] = process.argv.slice(2);
+// Vibe can report $0 and omit usage in models.json. Join only a unique
+// matching export. Its input count already includes the cache hits.
+function vibeUsage(dir,charges,rates) {
+  // USD per million, https://docs.mistral.ai/inference/pricing (2026-12-21).
+  // Use the workspace's exact model rate first, never a family-wide guess.
+  const list={"mistral-large-4-0":{in:0.70,read:0.07,out:2.10},"mistral-5-0-flash":{in:0.21,read:0.025,out:0.60}};
+  const jobs=new Map();
+  for(const m of charges){
+    if(m.harness!=="vibe")continue;
+    if(m.cost===0)delete m.cost;
+    if(m.session)jobs.set(m.session,jobs.has(m.session)?null:m);
+  }
+  if(!jobs.size)return;
+  const folder=path.join(dir,"vibe"), exports=new Map();
+  try {
+    if(!fs.lstatSync(folder).isDirectory())return;
+    for(const entry of fs.readdirSync(folder,{withFileTypes:true})){
+      if(!entry.isDirectory())continue;
+      try{
+        const file=path.join(folder,entry.name,"export.json"), stat=fs.lstatSync(file);
+        if(!stat.isFile()||stat.size>1048576)continue;
+        const {session_id:id,config,usage,cost_usd}=JSON.parse(fs.readFileSync(file,"utf8"));
+        const job=jobs.get(id);
+        if(job && job.model===config?.active_model)exports.set(job,exports.has(job)?null:{usage,cost_usd});
+      }catch{ /* incomplete export */ }
+    }
+  }catch{return;}
+  for(const [job,data] of exports){
+    if(!data)continue;
+    if(job.cost==null&&Number.isFinite(data.cost_usd)&&data.cost_usd>0)job.cost=data.cost_usd;
+    const {input_tokens:total,cached_input_tokens:read,output_tokens:out}=data.usage??{};
+    if(![total,read,out].every(n=>Number.isSafeInteger(n)&&n>=0)||total<read)continue;
+    const fresh=total-read;
+    job.usage={input_tokens:fresh,cache_read_input_tokens:read,output_tokens:out};
+    const rate=rates[job.model]??list[job.model];
+    if(job.cost!=null||!rate||![rate.in,rate.read,rate.out].every(Number.isFinite))continue;
+    job.cost=(fresh*rate.in+read*rate.read+out*rate.out)/1e6;
+    job.estimate={input:rate.in,read:rate.read,output:rate.out,source:rates[job.model]?"workspace":"Mistral list"};
+  }
+}
 // Only discovery needs to walk the archive. Match findRounds' directory
 // rules for a known round, including rejecting symlinks and missing logs.
 function singleRound(key) {
@@ -102,8 +142,10 @@ if (key==="active-logs") {
     const models=record("models.json")??{};
     // A launch profile describes intent. Prefer measured calls, then runner events.
     const charges=[...Object.values(models),record("plan.metrics.json"),record("draft.metrics.json")].filter(m=>m&&!m.cached);
+    vibeUsage(row.dir,charges,JSON.parse(process.env.WS_REVIEW_RATES||"{}"));
     const priced=charges.filter(m=>Number.isFinite(m.cost)&&m.cost>=0);
     if(priced.length)r.recordedUSD={amount:priced.reduce((sum,m)=>sum+m.cost,0),priced:priced.length,total:charges.length};
+    if(priced.some(m=>m.estimate))r.recordedUSD.estimated=priced.filter(m=>m.estimate).length;
     // Expose only attributed activity and measured usage, never CLI sessions or prompts.
     const events=new Map(), waves=new Map(), excluded=new Set();
     let wave="finder";
@@ -128,6 +170,7 @@ if (key==="active-logs") {
       for(const k of ["input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens"])
         if(Number.isFinite(m.usage?.[k]))out[k]=m.usage[k];
       if(Number.isFinite(m.cost))out.cost=m.cost;
+      if(m.estimate)out.estimate=m.estimate;
       if(Number.isFinite(m.elapsed_ms))out.elapsed_ms=m.elapsed_ms;
       return out;
     }
@@ -215,6 +258,7 @@ if (key==="active-logs") {
     judgeCounts(r.stages,result?.group_sizes,log);
     if(/^\d\d:\d\d:\d\d judge-progress /.test(r.last))r.last=null;
     r.findings=findings(row.dir,record,r.stages,result);
+    attributeFindings(r,packing,record("verdicts/group.json")?.groups);
     if(r.findings.length) {
       r.totals={};
       for(const f of r.findings) {

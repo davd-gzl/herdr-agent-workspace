@@ -80,6 +80,16 @@ Select one or more requests to allow or deny. Decide each merge separately.
 Open **New review** or send `/ws:review owner/repo#283` in a workspace chat.
 For a list or description, confirm the proposed pull requests in chat.
 Choose models and effort for **This review** or save **Defaults**.
+With an up-to-date Skills runner, **Full** adds craft, claims and page checks
+to the existing finders. **A** checks changed code, **B** follows effects
+outside the diff and **A+B** does both. **Findings** credits the reporters,
+including joint reports. **Files** keeps the original alongside formatted findings.
+
+**Timeline** marks estimated costs with ≈. When Vibe reports no charge,
+the reader uses the matching session’s token export and workspace rates,
+falling back to [Mistral list prices](https://docs.mistral.ai/inference/pricing)
+for known models. Cached input is counted once.
+
 A second finder unlocks a third. The third reads both angles once per bundle
 and never judges findings.
 

@@ -30,9 +30,9 @@ function reviewChats(reviews,waiting,tabs=[],includeListed=false) {
     const single=!all.some(other=>other.tab===p.tab && other!==p);
     const pending=single && waiting.find(w=>w.id===p.tab);
     if(pending&&!includeListed)continue;
-    const topic=shared("workspace.info."+p.terminal)?.topic;
+    const topic=shared("workspace.info."+p.terminal)?.topic||shared("workspace.sandboxes")?.[p.terminal]?.task;
     const name=single?tabs.find(t=>t.id===p.tab)?.name?.replaceAll("\x60",""):null;
-    const explicit=[topic,name].map(x=>/^(?:Review|Plan) · ([\w-]+\/[\w.-]+#\d+)$/.exec(x??"")?.[1]).find(Boolean);
+    const explicit=[topic,name].map(x=>/^(?:Review|Plan|Fix) · ([\w-]+\/[\w.-]+#\d+)$/i.exec(x??"")?.[1]).find(Boolean);
     const resumed=name && reviews.find(r=>name===r.name.split("/").pop()+" · "+subjectOf(r));
     const ref=pending?.ref||pending?.name||explicit||resumed?.name;
     if(ref && (includeListed||!reviews.some(r=>r.name.toLowerCase()===ref.toLowerCase())))chats.push({...p,ref});
@@ -44,10 +44,17 @@ function subjectOf(r){
 }
 function publishReviews(rows,waiting) {
   const tabs=spaces().flatMap(s=>s.tabs);
-  const subjects={},owners={};
+  const subjects={},owners={},links={};
   for(const r of rows)if(subjectOf(r))subjects[r.name.toLowerCase()]??=subjectOf(r);
-  for(const p of reviewChats(rows,waiting,tabs,true))owners[p.terminal]=p.tab;
-  for(const [key,val] of [["workspace.reviewSubjects",subjects],["workspace.reviewOwners",owners]])
+  for(const p of reviewChats(rows,waiting,tabs,true)){
+    owners[p.terminal]=p.tab;
+    const matches=rows.filter(r=>r.name.toLowerCase()===p.ref.toLowerCase()&&(r.path||r.run));
+    const active=matches.filter(r=>r.active);
+    if(active.length>1||!matches.length)continue;
+    const row=active[0]||matches.sort((a,b)=>b.time-a.time)[0];
+    links[p.terminal]={tab:p.tab,ref:p.ref,path:row.path||"early/"+row.run};
+  }
+  for(const [key,val] of [["workspace.reviewSubjects",subjects],["workspace.reviewOwners",owners],["workspace.reviewLinks",links]])
     if(JSON.stringify(shared(key))!==JSON.stringify(val))setShared(key,val);
 }
 function reviewKey(r){
@@ -65,18 +72,28 @@ function reviewEntries(reviews,waiting,chats) {
   return [...rows.values()];
 }
 // A review in another tab should not add controls to unrelated work.
-function chatRound() {
-  const tab=spaces().find(s=>s.active)?.tabs.find(t=>t.active);
+function chatRound(meta) {
+  const space=spaces().find(s=>s.active);
+  if(space?.machine)return null;
+  const tab=space?.tabs.find(t=>meta?t.id===meta.owner_tab:t.active);
   if(!tab)return null;
   const visible=panes().filter(p=>p.tab===tab.id);
-  const terminal=(visible.find(p=>p.focused)??(visible.length===1?visible[0]:null))?.terminal;
-  const topic=terminal && shared("workspace.info."+terminal)?.topic;
+  const terminal=meta?meta.terminal:(visible.find(p=>p.focused)??(visible.length===1?visible[0]:null))?.terminal;
+  if(!terminal)return null;
+  const topic=shared("workspace.info."+terminal)?.topic||shared("workspace.sandboxes")?.[terminal]?.task;
   const req=shared("workspace.reviewPanel");
-  const ref=[topic,visible.length===1?tab.name:null].map(t=>/^(?:Review|Plan) · ([\w-]+\/[\w.-]+#\d+)$/.exec(t??"")?.[1]).find(Boolean)
+  const ref=[topic,visible.length===1?tab.name:null].map(t=>/^(?:Review|Plan|Fix) · ([\w-]+\/[\w.-]+#\d+)$/i.exec(t??"")?.[1]).find(Boolean)
     || (terminal && req?.terminal===terminal && req.refs?.length===1?req.refs[0]:null);
+  const key="workspace.reviewReturn."+tab.id+".";
+  const exact=shared(key+terminal)||(visible.length===1&&shared(key+"single"));
+  const link=shared("workspace.reviewLinks")?.[terminal];
+  const agrees=r=>!ref||!r.ref||ref.toLowerCase()===r.ref.toLowerCase();
+  if(exact&&agrees(exact)&&!exact.path.startsWith("early/"))return exact.path;
+  if(link?.tab===tab.id&&agrees(link))return link.path;
+  if(exact&&agrees(exact))return exact.path;
   if(!ref)return null;
   const matches=(shared("workspace.activeReviews")??[]).filter(r=>r.name.toLowerCase()===ref.toLowerCase());
-  return matches.length===1?matches[0].path:null;
+  return matches.length===1?matches[0].path||(matches[0].run?"early/"+matches[0].run:null):null;
 }
 function action(key) {
   if (standalone() && !["chat","panes","terminal","changes","files"].includes(key)) {
@@ -203,12 +220,12 @@ export default class Desk extends View {
 
   toolbar(t,cx) {
     const width=this.barWidth??1000;
-    const reviewTools=!standalone() && !!node("review-progress")?.hidden && !!chatRound();
+    const review=!standalone()&&chatRound();
     const tool=(key,glyph,name)=>{
-      const label=width>=840 || (width>=450 && key==="new");
+      const label=width>=840 || (width>=450 && key==="new") || (width>=310&&key==="open-review");
       return h_flex().id("tool-"+key).h(28).px(width<400?5:8).gap(8).rounded(7).items_center().cursor_pointer().flex_none()
         .text_color(t.muted).accessibility_label(name).tooltip(shortcut[key]?name+"    "+shortcut[key]:name)
-        .hover(s=>s.bg(t.hover).text_color(t.foreground)).on_click(()=>action(key))
+        .hover(s=>s.bg(t.hover).text_color(t.foreground)).on_click(()=>key==="open-review"?show("detail",review):action(key))
         .child(icon(glyph,15))
         .when(label,e=>e.child(div().child(name)));
     };
@@ -226,8 +243,7 @@ export default class Desk extends View {
       .child(div().flex_1())
       .when(!standalone(),e=>e.child(tool("new","square-pen","New review"))
         .when(node("sidebar")?.hidden||node("sidebar")?.size?.px<160,b=>b.child(tool("archive","clock","Reviews"))))
-      .when(reviewTools,e=>e.child(tool("latest","layers","Workflow"))
-        .child(tool("findings","git-compare","Findings")));
+      .when(!!review&&!chat,e=>e.child(tool("open-review","layers","Open review")));
   }
 
   section(t, key, title, count, rows) {
@@ -325,7 +341,10 @@ export default class Desk extends View {
     const t = theme();
     if (this.reviewPanel) return this.reviewPanel.render(t);
     if (this.start) return this.start.render(t);
-    if (this.header) return header(this.header,t,this);
+    if (this.header) {
+      const path=!standalone()&&chatRound(this.header);
+      return header(this.header,t,this,path?()=>show("detail",path):null);
+    }
     if (this.inbox) return this.inbox.full(t);
     if (this.dialog) return this.dialog.render();
     if (this.bar) return this.toolbar(t,cx);
