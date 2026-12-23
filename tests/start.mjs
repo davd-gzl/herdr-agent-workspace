@@ -307,6 +307,37 @@ api.standalone=load("start","standalone");
   assert.equal(label(update+"\nTarget: https://github.com/other/repo/pull/3"),"");
   assert.equal(label(update+"\n\n"+update),"");
 }
+{
+  const parse=load("permissions","approvalDraft"),html=load("permissions","approvalHtml");
+  const q={id:"one",title:"Issue draft"};
+  const request="== issue.md\nTarget: https://github.com/team/widget/issues/new\nStatus: Search complete\n\n## Title\n\nRestore dates\n\n## Body\n\n## Steps\n\n- Reopen";
+  const detail=Object.freeze({...q,details:request});
+  const draft=parse(q,detail);
+  assert.deepEqual(draft,{action:"Create issue",target:"team/widget",title:"Restore dates",body:"\n## Steps\n\n- Reopen",meta:"Status: Search complete\n"});
+  assert.deepEqual(parse(q,{...q,details:request.replaceAll("\n","\r\n")}),draft);
+  for(const details of [request+"\n"+request,request+"\nTarget: other",request+"\n## Body\nSecond",
+    request.replace("Status:", "Warning:"),request.replace("github.com","example.com"),
+    request.replace("issues/new","pull/4"),request.replace("## Body","## Other")])
+    assert.equal(parse(q,{...q,details}),null);
+  for(const invalid of [{id:"two"},{title:"Comment"},{failed:true},{details:null}])
+    assert.equal(parse(q,{...detail,...invalid}),null);
+  const pr={...q,title:"Open or update a pull request"};
+  const update=request.replace("issue.md","pr-body.md").replace("issues/new","pull/9").replace("Status: Search complete","Head: abc\nReader passes: xyz");
+  assert.equal(parse(pr,{...pr,details:update}).target,"team/widget#9");
+  assert.equal(parse(pr,{...pr,details:update.replace("pull/9","compare/main...dev:widget:fix")}).target,"team/widget · dev:widget:fix → main");
+  assert.equal(html("**Result:** \x60x\x60 <img> & <a>"),"<strong>Result:</strong> <code>x</code> &lt;img&gt; &amp; &lt;a&gt;");
+  assert.equal(html("**raw**\n  <tag>",true),"**raw**<br>&nbsp;&nbsp;&lt;tag&gt;");
+  const sheet=Object.create(load("permissions","Permissions").prototype);
+  sheet.draftHeader({},q,detail,draft);
+  clicks.get("metadata-one")({},cx);
+  assert.equal(sheet.metadataDetail,detail);
+  clicks.get("source-one")({},cx);
+  assert.equal(sheet.sourceDetail,detail);
+  sheet.draftHeader({},q,detail,draft);
+  clicks.get("source-one")({},cx);
+  assert.equal(sheet.sourceDetail,null);
+  assert.equal(detail.details,request);
+}
 api.Permissions=load("permissions","Permissions");
 let currentView="chat";
 api.appWindow=()=>({visible:true});

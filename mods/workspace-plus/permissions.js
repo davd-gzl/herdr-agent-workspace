@@ -1,7 +1,7 @@
 import {agents,focused,panes,exec,home,run,setShared,shared,openOverlay,closeOverlay,settings} from "herdr";
 import {standalone} from "./start.js";
 import {div,svg} from "gpui-kit";
-import {h_flex,v_flex,Input,InputState,ScrollHandle} from "gpui-base";
+import {h_flex,v_flex,Input,InputState,ScrollHandle,TextView} from "gpui-base";
 
 const names={claude:"Claude",codex:"Codex",vibe:"Vibe",broker:"Broker"};
 const row=()=>h_flex().items_center().flex_none().gap(5);
@@ -29,6 +29,69 @@ function draftAction(details){
   if(num)return "Update "+match[1]+"#"+num[1];
   const compare=/^compare\/([^\s?]+?)\.\.\.[^:]+:[^:]+:[^?]+/.exec(match[2]);
   return compare?"Open PR in "+match[1]+" → "+compare[1]:"";
+}
+// Format a single known broker envelope. Leave mixed requests, warnings and
+// ambiguous targets intact, and never use draft content for authorization.
+function approvalDraft(q,detail){
+  if(detail?.id!==q.id||detail.title!==q.title||detail.failed||typeof detail.details!=="string")return null;
+  const issue=q.title==="Issue draft";
+  if(!issue&&q.title!==prRequest)return null;
+  const text=detail.details.replace(/\r\n/g,"\n");
+  const match=/^== (issue|pr-body)\.md\nTarget: https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(\S+)\n((?:(?:Status|Reader passes|Head): [^\n]+\n)*)\n*## Title\n+([^\n]+)\n+## Body\n([\s\S]+)$/.exec(text);
+  if(!match)return null;
+  const [,file,repo,path,meta,title,body]=match;
+  if(!title.trim()||!body.trim()||/^(?:== |Target:|## )/.test(title)||/^(?:== |Target:|## (?:Title|Body))/m.test(body))return null;
+  if(issue){
+    if(file!=="issue"||path!=="issues/new")return null;
+    return {action:"Create issue",target:repo,title,body,meta};
+  }
+  if(file!=="pr-body")return null;
+  const update=/^pull\/(\d+)$/.exec(path);
+  if(update)return {action:"Update PR",target:repo+"#"+update[1],title,body,meta};
+  const open=/^compare\/([\w./-]+)\.\.\.([\w.-]+:[\w.-]+:[\w./-]+)$/.exec(path);
+  return open?{action:"Open PR",target:repo+" · "+open[2]+" → "+open[1],title,body,meta}:null;
+}
+
+// Use native selectable text. Only markup generated here reaches the renderer.
+// Keep URLs, HTML and image syntax visible and inert in a permission prompt.
+function approvalHtml(text,literal=false){
+  const safe=wrap(text.replace(/\r\n/g,"\n"),true).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  if(literal)return safe.split("\n").map(line=>line.replace(/\t/g,"    ")
+    .replace(/^ +| {2,}/g,s=>"&nbsp;".repeat(s.length))||"&nbsp;").join("<br>");
+  return safe.replace(/\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*/g,(_,code,bold)=>
+    code?"<code>"+code+"</code>":"<strong>"+bold+"</strong>").replace(/\n/g,"<br>");
+}
+function approvalText(key,text,t,literal=false){
+  const view=TextView.html(key,"<span>"+approvalHtml(text,literal)+"</span>").selectable(true)
+    .text_size(literal?13:14).line_height(literal?"20px":"22px").text_color(t.foreground);
+  return literal?view.font_family(settings().font_family||"monospace"):view;
+}
+function draftBody(t,id,text){
+  const out=v_flex().flex_none().gap(8).py(6).pr(8),lines=text.split("\n");
+  for(let i=0;i<lines.length;){
+    const key="draft-"+id+"-"+i,line=lines[i++];
+    if(!line.trim())continue;
+    if(/^\x60{3}[\w+.-]*\s*$/.test(line)){
+      const start=i;
+      while(i<lines.length&&!/^\x60{3}\s*$/.test(lines[i]))i++;
+      const code=lines.slice(i===lines.length?start-1:start,i).join("\n");
+      i++;
+      out.child(div().flex_none().rounded(6).bg(t.raised).px(10).py(7).child(approvalText(key,code,t,true)));
+    }else if(/^#{1,6} +/.test(line)){
+      out.child(div().font_bold().text_size(15).line_height("22px").child(wrap(line.replace(/^#+ +/,""),true)));
+    }else if(/^> /.test(line)){
+      out.child(div().border_l(2).border_color(t.border).pl(8).text_color(t.muted).line_height("19px").child(wrap(line.slice(2),true)));
+    }else if(/^[-*+] /.test(line)){
+      out.child(h_flex().items_start().flex_none().gap(8).pl(5)
+        .child(div().text_color(t.muted).line_height("22px").child("•"))
+        .child(div().min_w(0).flex_1().child(approvalText(key,line.slice(2),t))));
+    }else{
+      const start=i-1;
+      while(i<lines.length&&lines[i].trim()&&!/^(?:\x60{3}|#{1,6} |[-*+>] )/.test(lines[i]))i++;
+      out.child(approvalText(key,lines.slice(start,i).join("\n"),t));
+    }
+  }
+  return out;
 }
 const displayTitle=q=>q.action||(q.title===prRequest?"Pull request · check target":q.title);
 function destination(title){
@@ -378,6 +441,26 @@ export class Permissions {
       finally{detail.opening=false;cx.notify();}
     });
   }
+  draftHeader(t,q,detail,draft){
+    const source=this.sourceDetail===detail,expanded=this.metadataDetail===detail;
+    const header=row().flex_wrap().gap(9).pb(7).border_b(1).border_color(t.border)
+      .child(div().font_bold().text_size(15).child(draft.action))
+      .child(div().min_w(0).font_semibold().text_color(t.accent).child(wrap(draft.target)))
+      .child(gap());
+    const toggle=(name,label,field,active)=>row().id(name+"-"+q.id).h(26).px(8).rounded(5).cursor_pointer()
+      .bg(active?t.selected:t.raised).hover(e=>e.bg(t.hover)).accessibility_label(label)
+      .on_click((_,cx)=>{cx.stop_propagation();this[field]=active?null:detail;cx.notify();}).child(label);
+    if(!source&&draft.meta)header.child(toggle("metadata",expanded?"▾ Details":"▸ Details","metadataDetail",expanded));
+    return header.child(toggle("source",source?"Preview":"Source","sourceDetail",source));
+  }
+  draftPreview(t,q,detail,draft){
+    const card=v_flex().flex_none().gap(6).py(6).pr(6);
+    if(this.sourceDetail===detail)return card.child(approvalText("source-text-"+q.id,detail.details,t,true));
+    if(this.metadataDetail===detail&&draft.meta)card.child(div().bg(t.raised).rounded(5).p(8).line_height("19px")
+      .child(wrap(draft.meta.trim(),true)));
+    return card.child(div().font_bold().text_size(18).line_height("25px").child(wrap(draft.title,true)))
+      .child(draftBody(t,q.id,draft.body));
+  }
   preview(t,q){
     const detail=this.details.get(q.id),d=destination(q.title);
     const card=v_flex().flex_none().gap(5).py(7).border_b(1).border_color(t.border)
@@ -474,10 +557,14 @@ export class Permissions {
     if(!batch.length)body.child(muted(this.offline?"Permissions unavailable":!groups.size?(this.query?"No matching requests":"No pending requests"):list.length?"Select requests or click a row to review it":"Open a group to review requests"));
     else{
       const name=section(batch[0]),total=this.items("").filter(q=>section(q)===name).length;
-      body.child(row().child(div().font_semibold().text_size(15).min_w(0).child(wrap(name))).child(gap())
+      const q=batch[0],detail=this.details.get(q.id),draft=batch.length===1&&approvalDraft(q,detail);
+      if(draft)body.child(this.draftHeader(t,q,detail,draft));
+      else body.child(row().child(div().font_semibold().text_size(15).min_w(0).child(wrap(name))).child(gap())
         .child(muted(this.checked.size?batch.length+" of "+total+" selected":"")));
-      const details=v_flex().id("details-"+batch.map(q=>q.id).join(",")).flex_1().min_h(0).overflow_y_scrollbar();
-      for(const item of batch)details.child(this.preview(t,item));
+      const mode=draft&&this.sourceDetail===detail?"raw":draft&&this.metadataDetail===detail?"expanded":"details";
+      const details=v_flex().id(mode+"-"+batch.map(q=>q.id).join(",")).flex_1().min_h(0).overflow_y_scrollbar();
+      if(draft)details.child(this.draftPreview(t,q,detail,draft));
+      else for(const item of batch)details.child(this.preview(t,item));
       body.child(details);
       const buttons=row().child(this.controls(t,batch,false)).child(gap());
       if(this.checked.size)buttons.child(row().id("clear-selection").h(30).cursor_pointer().text_color(t.muted)
@@ -486,6 +573,7 @@ export class Permissions {
           this.checked.clear();this.error="";
           cx.notify();
         }).child("Clear selection"));
+      if(draft)buttons.border_t(1).border_color(t.border).pt(7);
       body.child(buttons.flex_none());
     }
     if(this.error)body.child(div().text_color(t.blocked).child(this.error));
@@ -510,7 +598,7 @@ export class Permissions {
         .child(row().id("close-inbox").size(28).justify_center().cursor_pointer().rounded(6).hover(e=>e.bg(t.hover))
           .on_click(()=>closeOverlay(this.p.overlay)).child(icon("x",16))))
       .child(h_flex().w_full().flex_1().min_h(0).overflow_hidden()
-        .child(v_flex().h_full().min_h(0).w("38%").min_w(0).gap(6).pr(12).border_r(1).border_color(t.border)
+        .child(v_flex().h_full().min_h(0).w("38%").max_w(330).min_w(0).gap(6).pr(12).border_r(1).border_color(t.border)
           .child(Input.new(this.search).h(32).rounded(7).px(10).bg(t.hover).flex_none()).child(nav))
         .child(body));
   }

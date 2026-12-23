@@ -341,7 +341,8 @@ export function header(meta,t,owner,openReview){
   const width=owner.headWidth??560;
   const cap=shared("workspace.caps")?.[p.terminal];
   const named=title?.named&&!Object.values(names).includes(title.name)?title.name:"";
-  const task=info?.topic||shared("workspace.sandboxes")?.[p.terminal]?.task;
+  const sandbox=shared("workspace.sandboxes")?.[p.terminal];
+  const task=info?.topic||sandbox?.task;
   // A single chat already has its title in the tab. Split panes still need their own topics.
   const single=panes().filter(item=>item.tab===p.tab).length===1;
   const inTab=single && (named||task) || named && task===named;
@@ -377,6 +378,9 @@ export function header(meta,t,owner,openReview){
   const heading=h_flex().w_full().h(28).px(compact?4:8).bg(t.chrome).flex_none().items_center().gap(compact?3:6)
     .child(image(p.app==="vibe"?"mods/workspace-plus/brands/mistral-color.svg":"icons/"+(p.app==="codex"?"codex":"claude")+".svg").size(14).flex_none())
     .child(div().min_w(0).max_w(90).truncate().font_semibold().tooltip(hint).child(label))
+    .when(sandbox?.ready===true,el=>el.child(div().id("sandbox-"+pane).flex_none().text_color(t.muted)
+      .tooltip("Sandbox session").accessibility_label("Sandbox session")
+      .child(svg("mods/workspace-plus/lock.svg").size(13))))
     .child(div().min_w(0).flex_1().truncate().text_color(t.muted).tooltip(hint).child(topic||""))
     .when(!!cap,el=>el.child(div().text_color(t.muted).text_size(11).child("$"+cap+" cap").tooltip("Native per-run USD limit")))
     .when(hasUsage&&width>=280,el=>el.child(div().min_w(0).max_w(Math.floor(width*.57)).overflow_hidden()

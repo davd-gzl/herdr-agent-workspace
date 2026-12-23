@@ -241,11 +241,18 @@ const Desk=new Function(...Object.keys(ui),load("main").replace("default class",
   let chat=true;
   const local={...ui,shared:k=>kv[k],panes:()=>[linked,neighbor],spaces:()=>[{active:true,tabs:[{id:"split",active:true}]}],
     theme:()=>({}),standalone:()=>false,observeTab:()=>({chat,available:true}),image:widget,show:(...args)=>paths.push(args)};
+  const locks=[];
+  local.svg=path=>{if(path==="mods/workspace-plus/lock.svg")locks.push(path);return widget();};
+  kv["workspace.sandboxes"]={a:{app:"claude-code",ready:true}};
   local.header=new Function(...Object.keys(local),load("split")+";return header")(...Object.values(local));
   const View=new Function(...Object.keys(local),load("main").replace("default class","class")+";return Desk")(...Object.values(local));
   for(const p of [neighbor,linked]){
     Object.assign(new View(),{header:{owner_tab:p.tab,owner_pane:p.pane,terminal:p.terminal}}).content({});
   }
+  assert.equal(locks.length,1);
+  delete kv["workspace.sandboxes"];
+  local.header({owner_tab:"split",owner_pane:"left",terminal:"a"},{},{});
+  assert.equal(locks.length,1);
   assert(!clicks.has("open-review-right"));
   clicks.get("open-review-left")({},{stop_propagation(){}});
   new View().toolbar({},{});
