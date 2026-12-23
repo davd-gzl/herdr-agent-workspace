@@ -11,11 +11,12 @@ import sys
 import tempfile
 import importlib.util
 import shutil
+import shlex
 import subprocess
 
 LEADS = ("orchestrator","review_planner","review_drafter")
-STAGES = LEADS + ("review_finder","review_content_finder","review_reflector","review_verifier","review_cross_family","review_third_finder")
-CHOICES = {"leadMode":("separate","reuse"),"reflection":("always","auto"),"estimate":tuple(str(n) for n in range(1,50)),"scope":("lean","normal","full"),"width":("tight","standard","wide"),
+STAGES = LEADS + ("review_finder","review_content_finder","review_reflector","review_verifier","review_cross_family","review_third_finder","review_second_judge")
+CHOICES = {"judgeScope":("off","critical","all"),"leadMode":("separate","reuse"),"reflection":("always","auto"),"estimate":tuple(str(n) for n in range(1,50)),"scope":("lean","normal","full"),"width":("tight","standard","wide"),
            "effort":("medium","high","xhigh"),"extra":("mistral",),
            "source":("source-only",),"critical":("critical-path",),
            "roles":("off","finder","judge","both")}
@@ -39,12 +40,19 @@ def write(path,body):
         f.write("\n")
     os.replace(f.name,path)
 
+def current_skills(root):
+    return (runner_scripts(root)/"change_flow.py").is_file()
+
 def settings_file(root):
+    if current_skills(root) and (root/"models.json").is_file():return root/"models.json"
     return root/("review.json" if (root/"review.json").is_file() else "models.json")
 
 def runner_scripts(root):
     # A managed install can pin the review runner independently of the shared checkout.
     local=Path(__file__).resolve().parent/"review-runtime/scripts"
+    if (root/"skills/scripts/change_flow.py").is_file():return root/"skills/scripts"
+    staged=local.parent/"changes/scripts"
+    if (staged/"change_flow.py").is_file():return staged
     return local if local.is_dir() else root/"skills/scripts"
 
 def supports_prefill(root):
@@ -56,7 +64,9 @@ def catalog(root):
     sys.path.insert(0,str(scripts))
     sys.dont_write_bytecode=True
     import models,review_profile
-    data=models.load(settings_file(root))
+    data=getattr(models,"launch_models",models.load)(settings_file(root))
+    if hasattr(models,"selectable_profiles"):
+        return data,models.selectable_profiles(data,review=True),scripts/"workflows/review-pipeline.json",review_profile
     adapters=models.review_adapters(data.get("review_harnesses",{}))
     choices={}
     for name in data["profiles"]:
@@ -64,8 +74,13 @@ def catalog(root):
         if p.get("ask") or not p.get("available",True):continue
         if p["harness"] not in (*models.REVIEW_HARNESSES,*adapters):continue
         choices[name]={k:p.get(k) for k in ("model","effort","harness","variants")}
-        choices[name]["lead"]=p["harness"] in ("claude","codex",*adapters)
+        choices[name]["lead"]=p["harness"] in (*getattr(models,"REVIEW_LEADS",("claude","codex")),*adapters)
     return data,choices,scripts/"workflows/review-pipeline.json",review_profile
+
+def supported_roles(resolver):
+    if not hasattr(resolver,"STAGE_PARENTS"):return STAGES
+    # The old third finder maps to the first member of the current panel.
+    return (*resolver.STAGE_PARENTS,*resolver.OPTIONAL_STAGES,"review_third_finder")
 
 def check_target(root,key,val):
     if key in ("head","base"):
@@ -92,10 +107,17 @@ def add_progress(folder):
     script=runner.read_text()
     call="res = await cli.call({ model, variant, label, body, opts, run: (args, input) => run(h, args, input, label), stopped: () => !!dead[h] })"
     edits=[
-        (call, "res = await progressCall(body => "+call.split("await ")[1]+", body, A.scratch, opts, say)"),
+        (call, "res = await progressCall(body => "+call.split("await ")[1]+", body, A.scratch, opts, say)\n    usageResult(label, h, res.usage, say)"),
+        ("function run(h, args, input, label) {",
+         "function run(h, args, input, label) {\n  const stream = usageStream(h, args, label, say)"),
+        ("...args], ROOT, env, input, label)", "...args], ROOT, env, input, label, stream)"),
+        ("input, label = 'shell step') {", "input, label = 'shell step', stream) {"),
+        ("p.stdout.on('data', d => { out += d })",
+         "if (stream) p.stdout.setEncoding('utf8').on('data', d => { out = stream(d) }).on('end', () => { out = stream('\\n') })\n"
+         "    else p.stdout.on('data', d => { out += d })"),
         ("return hit.answer", "progressResult(opts, hit.answer, say)\n    return hit.answer"),
         ("saveFinderRecord(label, opts.record, answer)", "progressResult(opts, answer, say)\n  saveFinderRecord(label, opts.record, answer)"),
-        ("import fs from 'node:fs'", "import fs from 'node:fs'\nimport {progressCall, progressResult} from './judge-progress.mjs'"),
+        ("import fs from 'node:fs'", "import fs from 'node:fs'\nimport {progressCall, progressResult, usageStream, usageResult} from './judge-progress.mjs'"),
     ]
     if source.count(marker)!=1 or any(script.count(key)!=1 for key,_ in edits):
         raise ValueError("Runner changed. Update the judge progress adapter before launching.")
@@ -103,6 +125,21 @@ def add_progress(folder):
     pipeline.write_text(source.replace(marker,marker+" judgeBatch: SOURCE_ONLY ? null : {name,cs},"))
     runner.write_text(script)
     shutil.copy2(Path(__file__).with_name("judge-progress.mjs"),folder/"workflows/judge-progress.mjs")
+
+def lead_progress(folder,source):
+    # Retain the original runtime's prompt, sandbox and CLI resolution.
+    file=source/"review-orchestrator.sh"
+    if not file.is_file():return ()
+    text=file.read_text()
+    here='HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd -P)'
+    output='--output-format json "${effort[@]}" --add-dir "${dirs[@]}")'
+    if text.count(here)!=1 or text.count(output)!=1:return ()
+    text=text.replace(here,here.replace("HERE=","LOCAL_RUNNER=")+"\nHERE="+shlex.quote(str(file.resolve().parent)))
+    pipe='--output-format stream-json --verbose "${effort[@]}" --add-dir "${dirs[@]}" | node "$LOCAL_RUNNER/workflows/judge-progress.mjs" "$PHASE" "$ROUND" "$MODEL")'
+    target=folder/file.name
+    target.write_text(text.replace(output,pipe))
+    target.chmod(0o700)
+    return (file.name,)
 
 OWN_REFUSAL="the user's own pull request takes the loop of skills/review/own-pr.md"
 
@@ -126,10 +163,12 @@ def local_runner(root,folder,third,custom=False,own_plan=False):
     copied=("review_profile.py","review-plan.py","review-setup.sh","review-start.sh",
             "workflows/review-pipeline.js","workflows/run-local.mjs")
     (folder/"workflows").mkdir(parents=True)
+    lead=lead_progress(folder,source)
     for directory in ("","workflows"):
         for path in (source/directory).iterdir():
             rel=path.relative_to(source)
             if str(rel) in ("workflows","__pycache__","workflows/__pycache__"):continue
+            if str(rel) in lead:continue
             if str(rel) in copied:shutil.copy2(path,folder/rel)
             else:(folder/rel).symlink_to(path)
     if third:
@@ -150,7 +189,7 @@ def local_runner(root,folder,third,custom=False,own_plan=False):
         start=folder/"review-start.sh"
         start.write_text(own_projection(start.read_text()))
     add_progress(folder)
-    copied+=("workflows/judge-progress.mjs",)
+    copied+=lead+("workflows/judge-progress.mjs",)
     spec=importlib.util.spec_from_file_location("local_profile",folder/"review_profile.py")
     module=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -158,7 +197,7 @@ def local_runner(root,folder,third,custom=False,own_plan=False):
 
 def prepare(root,o,batch=False,launch=False,save=False,own_plan=False):
     data,models,pipeline,resolver=catalog(root)
-    if not isinstance(o,dict) or set(o)-set(CHOICES)-set(TARGET)-{"profile","stages","model","harness"}:
+    if not isinstance(o,dict) or set(o)-set(CHOICES)-set(TARGET)-{"profile","stages","model","harness","finders","finderEfforts"}:
         raise ValueError("Unknown review option")
     if set(TARGET)&set(o) and (batch or save):raise ValueError("Paths and commit pins need a single PR")
     for key,valid in CHOICES.items():
@@ -167,24 +206,27 @@ def prepare(root,o,batch=False,launch=False,save=False,own_plan=False):
     profiles=data.setdefault("review_profiles",{})
     if profile and (not resolver.NAME.fullmatch(profile) or profile not in profiles):raise ValueError("Unknown review profile")
     stages=o.get("stages",{})
-    if not isinstance(stages,dict) or set(stages)-set(STAGES):raise ValueError("Unknown stage")
+    if not isinstance(stages,dict) or set(stages)-set(supported_roles(resolver)):raise ValueError("Unknown stage")
+    native=current_skills(root)
+    if not native and ("finderEfforts" in o or "finders" in o or "judgeScope" in o or "review_second_judge" in stages):
+        raise ValueError("Update Skills before using independent review roles")
     adaptive=supports_prefill(root) and not o.get("source") and not (o.get("model") or o.get("harness"))
     if not adaptive and ("leadMode" in o or "reflection" in o):raise ValueError("Choose a standard review with a compatible runner")
-    custom=bool(stages or o.get("roles") or o.get("leadMode") or o.get("reflection"))
+    custom=bool("finderEfforts" in o or "finders" in o or o.get("judgeScope") or stages or o.get("roles") or o.get("leadMode") or o.get("reflection"))
     if (custom or profile) and ("model" in o or "harness" in o):
         raise ValueError("Model and harness flags require the workspace profile without stage overrides")
     overlay=dict(profiles.get(profile,{}))
     tasks=data.get("tasks",{})
-    for role in STAGES:
+    for role in supported_roles(resolver):
         if role not in stages:continue
         edit=stages[role]
         if not isinstance(edit,dict) or not edit or set(edit)-{"key","effort"}:raise ValueError("Invalid stage choice")
         key=edit.get("key")
-        if key not in models or (role in LEADS and not models[key]["lead"]):raise ValueError("Choose an available model for "+role)
+        if key not in models or (role in getattr(resolver,"LEAD_STAGES",LEADS) and not models[key]["lead"]):raise ValueError("Choose an available model for "+role)
         assignment={"try":[key]}
         if "effort" in edit:
-            allowed=models[key]["variants"] or ["low","medium","high","xhigh","max"]
-            if role in ("review_cross_family","review_third_finder") or edit["effort"] not in allowed:
+            allowed=models[key].get("levels",models[key]["variants"] or ["low","medium","high","xhigh","max"])
+            if (not native and role in ("review_cross_family","review_third_finder")) or edit["effort"] not in allowed:
                 raise ValueError("Unsupported effort for "+role)
             if models[key]["effort"]:
                 # A profile-level effort wins over task settings. Give only this
@@ -200,11 +242,57 @@ def prepare(root,o,batch=False,launch=False,save=False,own_plan=False):
     if "roles" in o:
         role="review_cross_family"
         assignment=dict(overlay.get(role,tasks.get(role,{})))
-        if not assignment.get("try"):raise ValueError("Choose a second model")
+        if not assignment.get("try") and o["roles"]!="off":raise ValueError("Choose a second model")
         assignment.pop("roles",None)
         if o["roles"]!="off":assignment["roles"]=["finder","judge"] if o["roles"]=="both" else [o["roles"]]
-        overlay[role]=assignment
+        if assignment.get("try"):overlay[role]=assignment
     third="review_third_finder" in stages
+    if native:
+        # The stock runner accepts a finder panel and an independent judge.
+        panel=o.get("finders")
+        if third:
+            panel=[stages["review_third_finder"]["key"]]
+            overlay.pop("review_third_finder")
+            third=False
+        twin=overlay.get("review_cross_family",{})
+        if "finder" not in twin.get("roles",[]) and not o.get("extra"):
+            panel=[]
+        if panel is not None:
+            if not isinstance(panel,list) or any(not isinstance(k,str) or k not in models for k in panel):
+                raise ValueError("Choose available extra finders")
+            efforts=o.get("finderEfforts",{})
+            if not isinstance(efforts,dict):raise ValueError("Invalid finder efforts")
+            primary=overlay.get("review_finder",tasks.get("review_finder",{}))
+            passes=[next((data["profiles"][k]["model"] for k in spec.get("try",[]) if k in data["profiles"]),None)
+                    for spec in (primary,twin)] if "finder" in twin.get("roles",[]) else []
+            passes.extend(models[k]["model"] for k in panel)
+            if len(passes)!=len(set(passes)):raise ValueError("Choose a different model for each finder")
+            resolved=[]
+            for k in panel:
+                if k not in efforts:
+                    resolved.append(k)
+                    continue
+                allowed=models[k].get("levels",models[k]["variants"] or ["low","medium","high","xhigh","max"])
+                if efforts[k] not in allowed:raise ValueError("Unsupported finder effort")
+                override="local-"+digest(["extra",k,efforts[k]])
+                data["profiles"][override]={**data["profiles"][k],"effort":efforts[k]}
+                resolved.append(override)
+            overlay["review_extra_finders"]={"panel":resolved}
+        judge=overlay.get("review_second_judge",tasks.get("review_second_judge"))
+        if "judgeScope" in o or judge:
+            if "judge" in twin.get("roles",[]):
+                overlay["review_cross_family"]={**twin,"roles":["finder"]} if "finder" in twin["roles"] else {"try":twin["try"]}
+            if o.get("judgeScope")=="off":
+                overlay.pop("review_second_judge",None)
+                tasks=dict(tasks)
+                tasks.pop("review_second_judge",None)
+            elif judge:
+                overlay["review_second_judge"]={**judge,"scope":o.get("judgeScope",judge.get("scope","critical"))}
+                primary=overlay.get("review_verifier",tasks.get("review_verifier",{}))
+                def model(spec):
+                    return next((data["profiles"][k]["model"] for k in spec.get("try",[]) if k in data["profiles"]),None)
+                if model(judge)==model(primary):raise ValueError("Choose a different model for the second judge")
+            else:raise ValueError("Choose a second judge")
     if third and o.get("extra"):
         overlay.setdefault("review_cross_family",dict(tasks.get("review_cross_family",{})))["roles"]=["finder","judge"]
     if adaptive:
@@ -238,6 +326,8 @@ def prepare(root,o,batch=False,launch=False,save=False,own_plan=False):
     args=[]
     view=None
     instrument=launch and not o.get("source")
+    if native and profile and not overlay.get("orchestrator") and not tasks.get("orchestrator"):
+        raise ValueError("Choose a lead model")
     if profile or instrument:
         with tempfile.TemporaryDirectory() as tmp:
             if third or instrument:
@@ -249,7 +339,7 @@ def prepare(root,o,batch=False,launch=False,save=False,own_plan=False):
                 profiles[profile]=original
             if profile:args+=["--profile",profile]
             file=settings_file(root)
-            if custom:
+            if custom or native:
                 file=Path(tmp)/file.name
                 write(file,data)
             if profile:resolver.resolve(SimpleNamespace(models=file,pipeline=pipeline,name=profile,head="",effort=o.get("effort"),harness=None))
@@ -315,7 +405,7 @@ def save_profile(root,name,options):
     folder.mkdir(parents=True,exist_ok=True,mode=0o700)
     # Publish the complete file once, even when two editors save the same name.
     with tempfile.NamedTemporaryFile(mode="w",dir=folder) as f:
-        json.dump({"name":name,"options":options},f,indent=2)
+        json.dump({"name":name,"options":options,"catalog":digest(data)},f,indent=2)
         f.flush()
         try:os.link(f.name,folder/(digest(name.lower())+".json"))
         except FileExistsError:raise ValueError("A profile with this name already exists") from None
@@ -338,16 +428,25 @@ def handle(root,command,raw="{}"):
         for name,overlay in {"":{},**data.get("review_profiles",{})}.items():
             plan={}
             for role,spec in (data["tasks"]|overlay).items():
-                if role not in STAGES:continue
+                if role not in supported_roles(resolver):continue
                 key=next((k for k in spec["try"] if k in models),None)
                 plan[role]={"key":key,"effort":spec.get("effort"),"roles":(spec if settings_file(root).name=="review.json" else overlay.get(role,{})).get("roles",[])}
+            if current_skills(root):
+                plan["finders"]=[k for k in overlay.get("review_extra_finders",data["tasks"].get("review_extra_finders",{})).get("panel",[]) if k in models]
+                if "review_second_judge" in plan:
+                    plan["review_second_judge"]["scope"]=(data["tasks"]|overlay)["review_second_judge"].get("scope","critical")
             plans[name]=plan
         alias=None
         try:
             value=json.loads((Path.home()/".claude/settings.json").read_bytes()).get("model")
             if isinstance(value,str) and re.fullmatch(r"[\w.\[\]-]{1,50}",value):alias=value
         except (ValueError,OSError):pass
-        return {"prefill":supports_prefill(root),"session":alias,"plans":plans,"models":models,"defaults":defaults(root),"harnesses":resolver.HARNESSES,
+        changed=[]
+        for saved in (location(root,"config")/"profiles").glob("*.json"):
+            record=json.loads(saved.read_text())
+            if record.get("catalog")!=digest(data):changed.append(record["name"])
+        return {"stageParents":getattr(resolver,"STAGE_PARENTS",None),"leadStages":getattr(resolver,"LEAD_STAGES",LEADS),
+                "native":current_skills(root),"changed":changed,"prefill":supports_prefill(root),"session":alias,"plans":plans,"models":models,"defaults":defaults(root),"harnesses":resolver.HARNESSES,
                 "savedProfiles":saved_profiles(root),
                 "efforts":{"review_"+k:v.get("effort") for k,v in cfg.items() if isinstance(v,dict)},
                 "lines":cfg["finder"]["bundle_lines"],"slots":cfg.get("slots"),"bundles":{name:cfg["presets"][p]["finder"]["bundle_scale"]
@@ -455,20 +554,28 @@ def lock_job(root,target):
 def enqueue(root,mode,target,raw):
     # Accept only a single PR and typed options. No command, approval flag or
     # executable path can be supplied by a client.
-    if mode not in ("prefill","review") or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*",target):
+    if mode not in ("prefill","review","loop") or not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*",target):
         raise ValueError("Enter one PR link or owner/repository#number")
     opts=json.loads(raw)
     if not isinstance(opts,dict) or not supports_prefill(root) or opts.get("source"):raise ValueError("This runner cannot prefill a standard review")
     with lock_job(root,target) as lock:
         path=Path(lock.name).with_name("job.json")
         own,head=pull_info(target)
-        if own and mode=="review":
+        native=current_skills(root)
+        if mode=="loop" and not own:raise ValueError("Review loop requires your own PR")
+        if own and mode=="review" and not native:
+            raise ValueError("Update Skills for read-only review or use Review loop for edits")
+        if mode=="loop":
             prepare(root,opts)
             if opts.get("head",head)!=head:
                 raise ValueError("This PR changed. Prefill the latest revision before starting fixes.")
             return {"route":"fix","head":head}
-        args,view=prepare(root,opts,launch=True,own_plan=own)
-        command=[str(view/"runner/review-start.sh"),"--ceiling",opts.get("estimate","50"),*args]
+        args,view=prepare(root,opts,launch=True,own_plan=own and not native)
+        command=[str(view/"runner/review-start.sh"),"--ceiling",opts.get("estimate","50")]
+        if native:
+            command.append("--read-only")
+            if not opts.get("head"):command.extend(["--expect-head",head])
+        command.extend(args)
         if mode=="prefill":command.append("prefill")
         command.append(target)
         job=dict(target=target,options=opts,mode=mode,own=own,state="planning" if mode=="prefill" else "starting",

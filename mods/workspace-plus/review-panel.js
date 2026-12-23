@@ -2,7 +2,7 @@ import {Refresh,reviewFolder} from "./refresh.js";
 import {div} from "gpui-kit";
 import {h_flex,v_flex} from "gpui-base";
 import {checking,run,settings,shared,setShared,terminals} from "herdr";
-import {modelName,sessionDetails,readRound,show,openReviewTerminal,reviewData,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices,chatTip} from "./dialog.js";
+import {modelName,sessionDetails,readRound,checkAuthor,yourPR,show,openReviewTerminal,reviewData,stageGroups,judgeInfo,taskName,uiFont,tokens,jobStatus,decisionChoices,chatTip} from "./dialog.js";
 import {openProgress,phase,elapsed} from "./progress.js";
 
 const requestKey = "workspace.reviewPanel";
@@ -81,6 +81,7 @@ export class ReviewPanel {
         this.path=path;
         this.row=row;
         this.detail=detail;
+        if(detail?.target)checkAuthor(detail.target.repo+"#"+detail.target.number,cx);
         this.options=options;
         this.error=null;
       } catch {
@@ -107,7 +108,7 @@ export class ReviewPanel {
     const path=current?(this.path || (row?.run?"early/"+row.run:null)):null;
     const open=(page,focus)=>show("detail",path,page,focus);
     const reference=ref=>line().px(5).py(2)
-      .child(title(ref.split("/").pop(),ref).font_bold())
+      .child(title((yourPR(ref)?"Your PR · ":"")+ref.split("/").pop(),ref).font_bold())
       .when(!!path,e=>e.child(label(this.chatPending?"Opening…":"Open Claude Code",t.accent).id("rp-chat").cursor_pointer().py(3)
         .tooltip(chatTip()).hover(s=>s.underline()).on_click((e,cx)=>openReviewTerminal(this,path,r||row||{name:ref},cx,null,e?.modifiers?.shift))));
     const body=v_flex().id("review-scroll-"+(r?this.path:"pending")).flex_1().min_h(0)
@@ -178,9 +179,11 @@ export class ReviewPanel {
         const subject=live && judge?.current?"Now "+judge.current:null;
         const [state,ink]=jobStatus(s.state,t,this.error);
         const running=state==="Running";
-        const usage=s.state==="cached"?"":[["input_tokens","in"],["output_tokens","out"]]
-          .filter(([k])=>Number.isFinite(s[k])).map(([k,name])=>tokens(s[k])+" "+name).join(" · ");
-        const info=[s.model,usage].filter(Boolean).join(" · ");
+        const parts=s.state==="cached"?[]:[["input_tokens","in"],["cache_read_input_tokens","cache read"],
+          ["cache_creation_input_tokens","cache write"],["output_tokens","out"]].filter(([k])=>Number.isFinite(s[k]));
+        const breakdown=parts.map(([k,name])=>tokens(s[k])+" "+name).join(" · ");
+        const usage=parts.length?tokens(parts.reduce((n,[k])=>n+s[k],0))+" tokens":"";
+        const info=[s.model,breakdown].filter(Boolean).join(" · ");
         const task=name&&name.toLowerCase()!==stage.toLowerCase()?name:"";
         body.child(link("job-"+i+"-"+j,()=>open("Workflow",{stage,job:s.label}))
           .when(running,e=>e.bg(t.selected).border_l(2).border_color(t.accent).pl(3))

@@ -181,7 +181,7 @@ def early(folder, tree, target, active, launch):
                 with plan.open("rb") as source:
                     if b"on hold until you decide" in source.readline(512).lower():
                         stage = "Needs decision"
-        return dict(name=repo+"#"+number, stage=stage,
+        return dict(name=repo+"#"+number, stage=stage, stageStarted=path.stat().st_mtime,
                     active=active, time=launch, steps=steps, title=review_title(folder,rd), roundKey=str(key),moved=moved,
                     detail="Main runner log not started" if active else "No main runner log recorded")
     if active:

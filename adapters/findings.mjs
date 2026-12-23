@@ -1,9 +1,12 @@
+import {createHash} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
 // The runner labels a batch judge:firstFile+extraFiles:count[-duplicate].
 // A finder or angle can replace the count. Never count file matches as work.
-export function judgeCounts(stages, sizes, log) {
+export function judgeCounts(stages, sizes, log, candidates=[]) {
+  const summaries=new Map(candidates.filter(c=>typeof c.summary==="string").map(c=>[
+    JSON.stringify([c.file,c.line,createHash("sha256").update(c.summary).digest("hex")]),c.summary]));
   const judges=stages.filter(s=>s.kind==="judge");
   const remaining=new Map(), byLabel=new Map(judges.map(s=>[s.label,s]));
   const checkpoints=new Map();
@@ -19,7 +22,9 @@ export function judgeCounts(stages, sizes, log) {
         const done=[...new Set(p.done)], c=p.current;
         if(done.length>p.total || (c && (done.length===p.total || done.includes(c.index) ||
           !Number.isSafeInteger(c.index) || c.index<1 || typeof c.file!=="string")))continue;
-        checkpoints.set(p.label,{...p,done});
+        const previous=checkpoints.get(p.label);
+        const claims=previous?.name===p.name?previous.claims:p.claims;
+        checkpoints.set(p.label,{...p,done,claims});
       }catch{ /* An event can be incomplete during a refresh. */ }
     }
     const m=line.match(/^\d\d:\d\d:\d\d (judge:\S+): (\d+) candidates? without a verdict; a continuation takes /);
@@ -63,6 +68,13 @@ export function judgeCounts(stages, sizes, log) {
     const job=byLabel.get(label);
     job.assigned=p.total;
     job.batch=p.name;
+    const claims=p.claims;
+    if(Array.isArray(claims)&&claims.length===p.total&&new Set(claims.map(c=>c?.index)).size===p.total&&
+      claims.every(c=>Number.isSafeInteger(c?.index)&&c.index>0&&typeof c.file==="string"&&
+        (c.line==null||Number.isSafeInteger(c.line))&&typeof c.digest==="string")){
+      job.claims=claims.map(({index,file,line,digest})=>({index,file,line,
+        summary:summaries.get(JSON.stringify([file,line,digest]))}));
+    }
     if(p.final || job.state==="running")job.completed=p.done;
     if(job.state==="running" && !p.final && p.current)job.current=p.current;
   }
@@ -99,15 +111,21 @@ export function attributeFindings(r,packing,groups) {
     const positions=group?.some(c=>same(c,f))?group:[f];
     const checks=new Set(f.judges.map(j=>j.verify).filter(Boolean));
     const matches=new Map();
+    const ratings=[];
     for(const c of r.candidateContext){
-      if(c.origin!=="finder"||!jobs.has(c.finder)||!positions.some(p=>same(p,c)))continue;
       const angle=" + "+f.angle+" + ";
       const joined=c.angle&&(angle.includes(" + "+c.angle+" + ")||angle.includes(" + "+c.angle+" at "+c.file+":"+c.line+" + "));
+      // Judges sometimes move the anchor to the line that needs the fix.
+      if(!positions.some(p=>same(p,c))&&!(c.file===f.file&&joined&&checks.has(c.check)))continue;
       if(!joined&&!checks.has(c.check))continue;
+      if([1,2,3].includes(c.effort))ratings.push(c.effort);
+      if(c.origin!=="finder"||!jobs.has(c.finder))continue;
       const key=JSON.stringify([c.file,c.line,c.angle]);
       if(!matches.has(key))matches.set(key,new Set());
       matches.get(key).add(jobs.get(c.finder));
     }
+    if(ratings.length)f.difficulty=Math.max(...ratings);
+    else delete f.difficulty;
     if(!sources.size||[...sources].some(x=>x.startsWith("find:"))){
       for(const ids of matches.values())if(ids.size===1)sources.add([...ids][0]);
     }
@@ -158,7 +176,12 @@ export function findings(dir, record, stages, result) {
       (!s.wave || (s.wave==="followup")===followup) && s.label.includes(":more")===/-more\d*$/.test(batch));
     const models=[...new Set(pool.map(s=>s.model))];
     const exact=pool.filter(s=>s.batch===batch);
-    const job=exact.length===1?exact[0]:!master && matches.length===1 && !matches[0].batch?matches[0]:null;
+    // Saved runs can have several batches starting with the same file.
+    const records=Array.isArray(result?.judges)?result.judges.filter(j=>j?.verdicts==="verdicts/"+file):[];
+    const recorded=pool.filter(s=>records.length===1&&s.label.split("@")[0]===records[0].label);
+    const job=exact.length===1?exact[0]:master?null:records.length?
+      (recorded.length===1&&!recorded[0].batch?recorded[0]:null):
+      matches.length===1&&!matches[0].batch?matches[0]:null;
     for(const [i,v] of vs.entries()) {
       const x=add(v,batch+"-"+i);
       if(!x)continue;

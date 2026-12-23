@@ -1,6 +1,7 @@
 import {Refresh,reviewFolder,visible} from "./refresh.js";
 import {elapsed,followReview,openProgress} from "./progress.js";
 import {coverageStats,coverageView} from "./coverage.js";
+import {Changes} from "./changes.js";
 import {ReviewEditor,modelIcon} from "./editor.js";
 import {standalone} from "./start.js";
 import {dayMonth} from "./dates.js";
@@ -18,11 +19,12 @@ const canReview=()=>!standalone()&&!spaces().some(s=>s.active&&s.machine);
 const local = () => !standalone() && spaces().find(s=>s.active && !s.machine && s.folder===root());
 const session = () => home()+"/.config/herdr-app/mods/workspace-plus/bin/ws-session";
 const labels = {claude:"Claude Code",codex:"Codex",vibe:"Mistral Vibe"};
-const titles = {budget:"Run with budget",new:"New review",archive:"Reviews",detail:"Review"};
+const titles = {work:"Changes",budget:"Run with budget",new:"New review",archive:"Reviews",detail:"Review"};
 export function show(screen,path,page="Plan",focus={}) {
-  const large = screen==="detail" || screen==="archive";
-  openOverlay({mod:"workspace-plus",kind:"dialog",width:screen==="new"?0.9:large?0.93:580,
-    ...(screen==="new"?{height:0.72}:large?{height:0.88}:{}),props:{screen,page,...focus,...(path?{path}:{})}});
+  const form=screen==="new"||screen==="work"&&!path&&!focus.archive;
+  const large = screen==="detail" || screen==="archive" || screen==="work";
+  openOverlay({mod:"workspace-plus",kind:"dialog",width:form?0.9:large?0.93:580,
+    ...(form?{height:0.72}:large?{height:0.88}:{}),props:{screen,page,...focus,...(path?{path}:{})}});
 }
 export function target(raw) {
   const text=raw.trim();
@@ -31,10 +33,43 @@ export function target(raw) {
   return /^[\w-]+\/[\w.-]+#[1-9]\d*$/.test(ref) ? ref : "";
 }
 
+// Authorship is independent of Fix mode. Look up only an opened PR, never a list.
+const authors=new Map();
+export function checkAuthor(ref,cx,read=readRound){
+  const key=target(ref||"").toLowerCase();
+  if(!key||authors.get(key)?.until>Date.now())return;
+  const row={until:Date.now()+30000};
+  authors.set(key,row);
+  cx.spawn(async cx=>{
+    try{
+      const result=await read("author",key);
+      if(typeof result.own==="boolean"){
+        row.own=result.own;
+        row.until=Date.now()+600000;
+      }
+    }catch{} // Offline reviews stay readable.
+    row.checked=true;
+    cx.notify();
+  });
+}
+export function yourPR(ref){
+  const row=authors.get(ref?.toLowerCase());
+  return row?.own===true&&row.until>Date.now();
+}
+function prLink(ref){
+  const [repo,number]=target(ref).split("#");
+  if(!number)return text(ref,14);
+  const url="https://github.com/"+repo+"/pull/"+number;
+  const row=authors.get(ref.toLowerCase());
+  const label=yourPR(ref)?"Open your PR":row?.checked&&row.own==null?"Open PR (author unverified)":"Open PR";
+  return button("open-pr",label+" · "+repo+"#"+number,(_,cx)=>cx.open_url(url))
+    .text_color(theme().accent).tooltip(url);
+}
+
 export async function readRound(...args) {
   const r=await exec(home()+"/.local/bin/ws-reviews",args,{cwd:root(),...(["coverage","enqueue"].includes(args[0])?{timeout:35000}:{})});
   if (r.code && args[0]==="source")throw Error(r.stderr?.trim()||"Reviewed file unavailable");
-  if (r.code && ["enqueue","config","save-defaults","save-profile","preview","chat","desktop"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
+  if (r.code && ["changes","enqueue","config","save-defaults","save-profile","preview","chat","desktop"].includes(args[0]))throw Error(r.stderr?.trim()||"Review configuration unavailable");
   if (r.code && args[0]?.startsWith("early/"))throw Error("Review unavailable. Select the current run in Reviews.");
   if (r.code) throw Error("Waiting for a readable local review log. Check the local Paseo reader if this persists.");
   return JSON.parse(r.stdout);
@@ -64,6 +99,18 @@ async function openTerminalTab(command,args,compose){
   if(reply.code||result.error||!result.tab)throw Error();
   reviewView(result.tab,compose);
   return result.tab;
+}
+
+function activeChange(key,ref){
+  const pr=target(ref||"");
+  if(!key&&!pr)return;
+  const live=new Set(terminals().filter(t=>t.state==="live").map(t=>t.address));
+  return panes().find(p=>{
+    const link=shared("workspace.change."+p.tab);
+    return link&&live.has(p.terminal)&&(!link.terminal||p.terminal===link.terminal)&&
+      (p.app||shared("workspace.sandboxes")?.[p.terminal]?.ready)&&
+      (key&&link.key===key||pr&&link.pr===pr);
+  });
 }
 
 async function resumeReview(info,r,compose){
@@ -333,11 +380,22 @@ function reportRecord(block,link){
     return {file:link[2],line:Number(link[3]),url:link[4],placement:link[1]==="## "?"Inline":"Body",note:link[5],
       state:state[1],band:state[2],angle:state[3],summary,fields:fields.filter(([k])=>k!=="State"&&k!=="TL;DR")};
 }
+function difficulty(f,t){
+  const level=f?.difficulty;
+  const hint=["","Code read or one-line test","Targeted test","Build, integration test or cross-file trace"];
+  const name=["","Easy","Medium","Hard"][level];
+  return text(name||"Medium*",12).font_semibold()
+    .text_color(level===1?green():level===3?t.blocked:name?t.accent:t.muted)
+    .tooltip(name?"Difficulty to verify · "+hint[level]:"Difficulty to verify · runner default, no matched rating");
+}
 function reportRows(content,view,report,t){
   for(const [i,f] of report.records.entries()){
     const id="report-"+i;
+    const matches=(view.data?.findings??[]).filter(x=>x.file===f.file&&x.line===f.line&&x.band===f.band);
+    const source=matches.length===1?matches[0]:matches.find(x=>x.title===f.summary||x.judges?.some(j=>j.summary===f.summary));
     const format=(key,val)=>val.includes("\x60")?prose(id+"-"+key,val,t,view):paragraph(val);
     const meta=line().flex_wrap().gap(9).child(text(f.band).font_bold())
+      .child(difficulty(source,t))
       .child(text(f.state.toLowerCase()).font_semibold().text_color(f.state==="CONFIRMED"?green():t.muted))
       .child(locationLink(text(f.file.split("/").pop()+":"+f.line),view,id,f.file,f.line))
       .child(muted(f.placement).tooltip(f.placement+f.note))
@@ -391,7 +449,7 @@ function credits(names){
 function reading(r,f,owner){
   const t=theme();
   const list=scroll("read-"+f.index).gap(10).px(12);
-  list.child(line().child(text("#"+f.index)).child(muted(f.band||""))
+  list.child(line().child(text("#"+f.index)).child(muted(f.band||"")).child(difficulty(f,t))
     .child(text(f.state.toLowerCase()).font_semibold().text_color(f.state==="CONFIRMED"?green():t.muted)));
   const body=v_flex().w_full().min_w(0).max_w(1060).gap(8).flex_none();
   body.child(paragraph(f.title).text_size(16).font_semibold().line_height("22px"));
@@ -498,6 +556,8 @@ export function modelName(value){
     family[0].toUpperCase()+family.slice(1)+" "+v+"."+m)
     .replace(/^mistral-large-(\d+)-(\d+)$/i,"Mistral Large $1.$2")
     .replace(/^mistral-(\d+)-(\d+)-flash$/i,"Mistral Flash $1.$2")
+    .replace(/^gpt-(\d+(?:\.\d+)?)-([a-z]+)$/i,(_,v,name)=>"GPT "+v+" "+name[0].toUpperCase()+name.slice(1))
+    .replace(/^deepseek-v(\d+)-(\d+)-flash(?:-\d{4})?$/i,"DeepSeek V$1.$2 Flash")
     .replace(/^zai-glm-(\d+)-(\d+)$/i,"GLM $1.$2");
 }
 // Use one complete, attributed paragraph. Never turn a list, code sample
@@ -519,12 +579,27 @@ function prSummary(markdown,r){
 }
 // The recorded verdict is local to this revision. A finished runner alone
 // says nothing about approval, publication or the outcome of external checks.
-function fixChecks(r,left,view){
+function blockers(r){
+  const raw=r.fix?.reason||"";
+  if(!raw.startsWith("Blocking: "))return [];
+  const rows=raw.slice(10).replace(/\.$/,"").split(/; (?=row \d+, )/);
+  const found=rows.map(row=>{
+    const m=/^row (\d+), (.+?) at \x60([^\x60]+)\x60, the merge base behaves differently, so the branch introduces it$/.exec(row);
+    return m&&r.findings.find(f=>String(f.index)===m[1]&&f.band===m[2]&&f.state==="CONFIRMED"&&m[3]===f.file+":"+f.line);
+  });
+  return found.every(Boolean)?[...new Set(found)]:[];
+}
+function fixChecks(r,left,view,blocking){
   const t=theme(), fix=r.fix;
-  if(fix.reason){
+  if(blocking.length){
+    left.child(line().gap(8).child(text(blocking.length+(blocking.length===1?" blocker at review":" blockers at review"),14).font_bold().text_color(t.blocked))
+      .child(muted("Introduced by this PR · compared with the merge base")));
+  }else if(fix.reason){
     const previous=/^Not blocking, defects the branch did not introduce: row (\d+), (\w+) at \x60[^\x60]+\x60, the merge base shares it(?:; row \d+, \w+ at \x60[^\x60]+\x60, the merge base shares it)*\.$/.exec(fix.reason);
     const reason=previous?(fix.reason.includes("; row ")?"The flagged issues predate":previous[2]+" #"+previous[1]+" predates")+" this PR. No blocking change requested.":fix.reason;
-    left.child(paragraph(reason).font_semibold().when(previous,e=>e.tooltip(fix.reason)));
+    for(const note of reason.split(/;\s+(?=row \d+, )/)){
+      left.child(paragraph(note.replaceAll("\x60","")).when(reason.length<150,e=>e.font_semibold()).when(!!previous,e=>e.tooltip(fix.reason)));
+    }
   }
   if(fix.checks){
     left.child(heading("Local checks"));
@@ -559,6 +634,12 @@ function overviewModels(r){
   const lead=launch?r.launchModel:r.stages.find(s=>["plan","planner"].includes(s.kind)&&isKnown(s.model))?.model;
   const settings=r.config.settings.filter(({key,value})=>isKnown(value)&&
     !(key==="second"&&(value===lead||groups.has(value))));
+  const scope=settings.find(s=>s.key.toLowerCase()==="scope");
+  if(scope&&r.adrs?.length){
+    const count=r.adrs.length;
+    settings[settings.indexOf(scope)]={...scope,value:scope.value+" · "+count+(count===1?" ADR":" ADRs"),
+      tip:"Architecture decisions in finder assignments\n"+r.adrs.join("\n")};
+  }
   if(lead){
     const roles=groups.get(lead);
     settings.unshift({key:launch?"launched by":"planner",value:lead,tip:roles?lead+" · "+[...roles].join(", "):lead});
@@ -589,7 +670,8 @@ function overview(r,content,view,workers){
       .child(text((posted?"Posted":"Draft")+(decision?" · "+decision[1]:""),13).font_bold().text_color(color))
       .child(fill().child(prose("summary-verdict",draft.verdict.slice(decision?.[0].length??0),t,view))));
   }
-  if(r.fix&&!draft)fixChecks(r,left,view);
+  const blocking=r.fix&&!draft?blockers(r):[];
+  if(r.fix&&!draft)fixChecks(r,left,view,blocking);
   const active=r.stages.filter(s=>s.state==="running");
   if(active.length && !view.error){
     left.child(heading("In progress"));
@@ -607,7 +689,8 @@ function overview(r,content,view,workers){
       (!draft||f.state!=="CONFIRMED"||/^(critical|warning)$/i.test(f.band)));
     const priority=f=>f.state!=="CONFIRMED"?0:({critical:1,warning:2,nit:3}[f.band?.toLowerCase()]??4);
     needs.sort((a,b)=>priority(a)-priority(b));
-    const count=draft?4:8;
+    if(blocking.length)needs.sort((a,b)=>Number(blocking.includes(b))-Number(blocking.includes(a)));
+    const count=draft?4:Math.max(8,blocking.length);
     for(const f of needs.slice(0,count))left.child(findingSummary(f,r,view));
     if(r.fix&&!needs.length){
       for(const f of orderedFindings(r.findings).slice(0,4)){
@@ -625,13 +708,14 @@ function overview(r,content,view,workers){
       .child(text("See all findings ›").text_color(t.accent)));
   }
   if(r.coverage){
-    const {gaps,tasks,missing,changed,firstGap}=coverageStats(r.coverage);
+    const {gaps,tasks,missing,firstGap}=coverageStats(r.coverage);
     const open=[gaps?gaps+(gaps===1?" open check":" open checks"):"",
       tasks?tasks+(tasks===1?" open task":" open tasks"):""].filter(Boolean).join(" · ");
     right.child(heading("Coverage")).child(dataRow("coverage",(_,cx)=>view.select("Bounds",cx)).px(0).py(0)
-      .child(fill().child(paragraph(open||"No open checks recorded").font_semibold()))
+      .child(fill().child(paragraph(open||(missing?"Review changed functions":"No open checks recorded")).font_semibold()))
       .child(text("Inspect ›").text_color(t.accent)));
-    if(firstGap&&gaps===1)right.child(paragraph(firstGap.rule));
+    if(firstGap)right.child(paragraph(scanTitle(firstGap.rule)).tooltip(firstGap.rule));
+    if(missing)right.child(paragraph(missing+(missing===1?" changed function has":" changed functions have")+" no linked rule.").text_color(t.muted));
     if(r.fix){
       const counts=new Map();
       for(const {state} of r.coverage.items)counts.set(state,(counts.get(state)||0)+1);
@@ -646,7 +730,7 @@ function overview(r,content,view,workers){
           .when(!!f.added,e=>e.child(text("+"+f.added).text_color(green())))
           .when(!!f.removed,e=>e.child(text("−"+f.removed).text_color(t.blocked))));
       }
-    }else if(changed.length)right.child(paragraph((changed.length-missing)+" of "+changed.length+" changed functions have a bound").text_color(t.muted).text_size(12));
+    }
   }else if(r.bounds?.length){
     const gaps=r.bounds.filter(b=>!hasEvidence(b));
     const files=[...new Set(gaps.map(b=>b.file?.split("/").pop()).filter(Boolean))];
@@ -932,8 +1016,9 @@ export function judgeInfo(s,r) {
     const verdict=f.judges?.find(j=>j.label===s.label);
     if(verdict)linked.push({f,verdict});
   }
+  const claims=(s.claims||[]).filter(c=>!linked.some(({f})=>String(f.index)===String(c.index)));
   const related=[],seen=new Set();
-  for(const c of r.candidateContext??[]){
+  for(const c of s.claims?.length||linked.length?[]:r.candidateContext??[]){
     if(c.origin && s.wave && c.origin!==s.wave)continue;
     if(c.file.split("/").pop()!==file && !linked.some(({f})=>f.file===c.file) &&
       !(more && s.locations?.includes(c.file+":"+c.line)))continue;
@@ -953,12 +1038,15 @@ export function judgeInfo(s,r) {
   const live=s.state==="running";
   const c=live?s.current:null;
   const current=c?"#"+c.index+" · "+[c.file.split("/").pop(),c.line].filter(Boolean).join(":"):null;
+  const active=c&&claims.find(x=>x.index===c.index&&x.file===c.file&&x.line===c.line);
+  const pending=claims.find(x=>!s.completed?.includes(x.index));
+  const subject=c?active?.summary:pending?.summary||linked[0]?.verdict.summary||linked[0]?.f.title||claims[0]?.summary;
   const progress=s.completed?.length??judged;
   const known=progress>0 || s.completed!=null;
   const count=assigned!=null && progress<=assigned?(known?progress:"—")+"/"+assigned:
     known?progress+" judged":"—";
   const workload=assigned!=null && progress<=assigned?count+(live?" reported":" judged"):known?count:"Count unknown";
-  return {role,source,linked,related,scope,topic,count,workload,current,assigned,judged,focus:focus && !/^\d+$/.test(focus)?focus:""};
+  return {role,source,linked,related,claims,subject,scope,topic,count,workload,current,assigned,judged,focus:focus && !/^\d+$/.test(focus)?focus:""};
 }
 
 function scanTitle(value) {
@@ -1112,10 +1200,6 @@ function documentView(view,id,value,t){
   }
   return out;
 }
-function stamp(seconds){
-  const d=new Date(seconds*1000),pad=n=>String(n).padStart(2,"0");
-  return dayMonth(d.getTime()).slice(0,5)+"  "+pad(d.getHours())+":"+pad(d.getMinutes());
-}
 function draftFile(name){
   return /^(?:design-comment|comment(?:[_.-][\w.-]+)?)\.md$/.test(name);
 }
@@ -1245,7 +1329,8 @@ export function reviewData(r){
   const [repo,number]=ref.split("#");
   const stages=(r.steps??[]).map(s=>({...s,...s.tokens,kind:s.name==="Plan"?"plan":"design",label:s.name}));
   const running=r.active && (r.stage==="Design judge"?"design":r.stage==="Planning"?"plan":null);
-  if(running&&!stages.some(s=>s.kind===running))stages.push({kind:running,label:r.stage,name:r.stage,state:"running"});
+  if(running&&!stages.some(s=>s.kind===running))stages.push({kind:running,label:r.stage,name:r.stage,state:"running",
+    started:r.stageStarted?new Date(r.stageStarted*1000).toISOString().slice(11,19):null,approximate:true});
   const priced=stages.filter(s=>Number.isFinite(s.cost));
   const p=r.plan??{};
   const settings=Object.entries({Preset:p.preset,Scope:p.scope,Profile:r.profile,Design:p.design,"Critical path":p.critical_path})
@@ -1307,9 +1392,19 @@ export function sessionDetails(data){
   return [isKnown(data.session)?(isKnown(data.agent)?data.agent:"Session")+" · "+data.session:"",
     isKnown(data.workers)?"Workers · "+data.workers:""].filter(Boolean);
 }
+function startClock(s,updated){
+  if(s.state==="cached")return "";
+  const at=new Date(updated||Date.now());
+  if(/^\d\d:\d\d:\d\d$/.test(s.started)){
+    at.setUTCHours(...s.started.split(":").map(Number),0);
+    if(at.getTime()>(updated||Date.now()))at.setUTCDate(at.getUTCDate()-1);
+  }else if(s.saved&&Number.isFinite(s.elapsed_ms))at.setTime(s.saved*1000-s.elapsed_ms);
+  else return "";
+  return (s.approximate||!s.started?"≈":"")+[at.getHours(),at.getMinutes(),at.getSeconds()].map(n=>String(n).padStart(2,"0")).join(":");
+}
 function displayedColumns(stages,compact){
   const measured=stages.filter(s=>s.state!=="cached");
-  return [...(compact?[]:tokenColumns),["cost","Cost",measured.some(s=>s.estimate)?72:54],["elapsed_ms","Elapsed",68]].filter(([field])=>
+  return [["elapsed_ms","Elapsed",68],...(compact?[]:tokenColumns),["cost","Cost",measured.some(s=>s.estimate)?72:54]].filter(([field])=>
     measured.some(s=>field==="elapsed_ms"?elapsed(s)!=="—":Number.isFinite(s[field])));
 }
 function activity(events){
@@ -1383,18 +1478,30 @@ export function workflow(r,open,view,compact=false) {
   return graph;
 }
 
+function sectionTabs(names,active,label,select,tip=()=>null){
+  const t=theme();
+  return line().gap(4).flex_wrap().border_b(1).border_color(t.border).children(names.map((name,i)=>
+    h_flex().id("section-"+name).h(29).items_center().px(7).gap(4).cursor_pointer()
+      .tooltip(tip(name)||(i<9?"Shortcut "+(i+1):label(name)))
+      .hover(s=>s.bg(t.hover)).text_color(active===name?t.accent:t.muted)
+      .when(active===name,e=>e.font_bold().border_b(2).border_color(t.accent))
+      .on_click((_,cx)=>select(name,cx))
+      .child(muted(String(i+1))).child(text(label(name)))));
+}
+
 export class Dialog {
   constructor(p,cx) {
     this.p=p;
     this.handle=cx.focus_handle();
-    if(p.screen==="detail")this.handle.focus();
-    if(p.screen==="new"){
+    if(p.screen==="detail"||p.screen==="work"&&p.path)this.handle.focus();
+    if(p.screen==="new"||p.screen==="work"&&!p.path&&!p.archive){
       cx.bind_keys([{keystroke:"ctrl-enter",action:"ws_run",context:"ReviewComposer"},
         {keystroke:"ctrl-shift-enter",action:"ws_plan",context:"ReviewComposer"}]);
     }
-    if(p.screen==="new")this.editor=new ReviewEditor(cx,readRound,p.custom,p.job);
+    if(p.screen==="work")this.changes=new Changes(p,cx,readRound,checkAuthor);
+    if(p.screen==="new")this.editor=new ReviewEditor(cx,readRound,p.custom,p.job,p.guarantees);
     this.page=p.page==="Read"?"Findings":p.page??"Plan";
-    this.query=p.screen==="archive"?(p.path??""):p.job?.target||"";
+    this.query=p.screen==="archive"?(p.path??""):p.job?.target||p.target||"";
     if(p.screen==="budget"){
       this.provider="claude";
       this.cap=InputState.new({placeholder:"USD limit"});
@@ -1411,7 +1518,7 @@ export class Dialog {
           cx.timer.after(220,cx=>{if(this.query===stamp)this.loadStats(cx);});
         }
         cx.notify();});
-      if(p.job)this.input.set_value(p.job.target);
+      if(p.job||p.target)this.input.set_value(this.query);
       this.input.focus();
     }
     if (p.screen==="archive"){
@@ -1460,7 +1567,10 @@ export class Dialog {
         const data=await fn();
         if(ticket===this.ticket) {
           this.data=data;this.error=null;
-          if(this.p.screen==="detail"&&!data.documents)this.readCoverage(data,cx);
+          if(this.p.screen==="detail"){
+            if(data.target)checkAuthor(data.target.repo+"#"+data.target.number,cx);
+            if(!data.documents)this.readCoverage(data,cx);
+          }
         }
       } catch(e) {
         if(ticket===this.ticket) this.error=e.message;
@@ -1479,7 +1589,7 @@ export class Dialog {
         const route=await readRound("enqueue",kind,ref,JSON.stringify(options));
         setShared("workspace.reviewChanged",Date.now());
         if(route.route==="fix"){
-          if(kind!=="review"||!/^([0-9a-f]{40})$/.test(route.head)||options.head&&options.head!==route.head)
+          if(!["loop","review"].includes(kind)||!/^([0-9a-f]{40})$/.test(route.head)||options.head&&options.head!==route.head)
             throw Error("Check the PR revision before starting fixes.");
           const name="Review · "+ref,folder=root();
           const space=local()||spaces().find(s=>!s.machine&&s.folder===folder);
@@ -1497,6 +1607,22 @@ export class Dialog {
       }catch(e){this.started=false;this.editor.message="";this.error=e.message;cx.notify();}
     });
   }
+  work(){
+    return this.changes.render({line,fill,scroll,muted,text,button,paragraph,prose,sectionTabs,tableHead,cell,dataRow,mic,show,
+      detail:!!this.p.path,field:input=>this.field(input),modelName,prLink,existing:activeChange,
+      rejoin:p=>{focusReviewPane(p,true);closeOverlay(this.p.overlay);},
+      start:async(request,name,app)=>{
+        if(!canReview())throw Error("Select a local workspace first.");
+        const space=local()||spaces().find(s=>!s.machine&&s.folder===root());
+        const pr=target(this.changes.item?.pr||request.goal);
+        if(activeChange(request.key,pr))throw Error("This change is already open.");
+        const argv=[session(),"start","--id-env","HC_TERMINAL_ID",app,"change",JSON.stringify(request)];
+        const tab=space?await openTerminalTab("tab.new",{space:space.id,folder:root(),name,argv},true):
+          await openTerminalTab("space.new",{machine:"",folder:root(),tab:name,argv},true);
+        if(pr||request.key)setShared("workspace.change."+tab,{pr,key:request.key,terminal:panes().find(p=>p.tab===tab)?.terminal});
+        closeOverlay(this.p.overlay);
+      }});
+  }
   inspectPlan(){
     if(this.p.job?.plan?.round)show("detail",this.p.job.plan.round,"Plan",{historyOverlay:this.p.overlay});
   }
@@ -1513,7 +1639,7 @@ export class Dialog {
       return this.enqueue("prefill",ref,retry,cx);
     }
     if(this.editor.cfg.prefill&&ref&&!options.source&&cx){
-      return this.enqueue(mode==="plan"?"prefill":"review",ref,options,cx);
+      return this.enqueue(mode==="plan"?"prefill":mode,ref,options,cx);
     }
     this.started=true;
     const refs=batch?[...this.query.matchAll(/\b([\w-]+\/[\w.-]+)(?:#|\/pull\/)([1-9]\d*)\b/g)]:[];
@@ -1532,8 +1658,8 @@ export class Dialog {
     closeOverlay(this.p.overlay);
   }
 
-  field() {
-    return Input.new(this.input).h(38).px(11).rounded(8).border_1().border_color(theme().accent).bg(theme().background).text_size(13);
+  field(input=this.input) {
+    return Input.new(input).h(38).px(11).rounded(8).border_1().border_color(theme().accent).bg(theme().background).text_size(13);
   }
 
   budget(){
@@ -1621,7 +1747,7 @@ export class Dialog {
           group.child(row.child(h_flex().id(r.path).min_w(0).flex_1().items_center().gap(8).h(26).rounded(4)
             .cursor_pointer().hover(e=>e.bg(t.hover)).on_click(open)
             .child(cell(dayMonth(r.updated),73).text_color(t.muted))
-            .child(cell(i?"↳ "+label:short,166,false,r.id+" · "+label).font_semibold().text_color(i?t.muted:t.accent))
+            .child(cell(i?"↳ "+label:(r.job?.own||yourPR(r.id)?"Your PR · ":"")+short,166,false,r.id+" · "+label).font_semibold().text_color(i?t.muted:t.accent))
             .child(cell(r.title===short?"":r.title,null,false,hint))
             .child(cell(r.job?"":r.confirmed,75,true).text_color(r.confirmed?green():t.muted))
             .child(cell(r.minutes==null?r.job?"":"—":r.minutes+"m",50,true).text_color(t.muted))
@@ -1678,7 +1804,6 @@ export class Dialog {
     if(judge?.role && judge.role!=="Judge")add("Pass",[judge.role]);
     if(judge?.focus && !["other","second","settle","more"].includes(judge.focus))add("Focus",[judge.focus.replaceAll("+"," · ")]);
 
-    const history=activity(s.events??[]);
     add("Run",[appName(s.harness),s.attempts>1&&s.attempts!==(s.events??[]).filter(e=>e.event==="start").length?s.attempts+" attempts":null]);
 
     const finder=r.config.finders.find(f=>f.label===s.label || f.label===s.label?.split("@")[0]);
@@ -1689,10 +1814,10 @@ export class Dialog {
       for(const g of r.config.guarantees.filter(g=>ids.includes(g.id)))add(g.id,[g.statement]);
     }
     if(files.length && !(files.length===1&&files[0]===judge?.scope))add("Files",[files.join("\n")]);
-    add("Activity (UTC)",history);
+    add("Activity",activity((s.events??[]).map(e=>({...e,at:startClock({started:e.at},r.updated)||e.at}))));
     if(s.note)add("Note",[s.note]);
     if(!judge)return box;
-    if(s.completed?.length && s.state==="running"&&!judge.linked.length)
+    if(s.completed?.length && s.state==="running"&&!judge.linked.length&&!judge.claims.length)
       add("Judged IDs",[s.completed.map(n=>"#"+n).join(", ")]);
     if(judge.linked.length){
       const totals=new Map();
@@ -1709,10 +1834,20 @@ export class Dialog {
       box.child(selectable("judge-result-"+f.index,(_,cx)=>{
         this.select("Findings",cx);this.item=f.index;
       }).py(3).px(0).child(muted("#"+f.index).w(32)).child(locationLink(text(location(f.file,f.line)).w(180).truncate().font_medium(),this,"verdict-"+f.index,f.file,f.line))
-        .child(fill().truncate().child(scanTitle(verdict.summary||f.title)))
+        .child(fill().child(paragraph(verdict.summary||f.title)))
         .child(text(state.toLowerCase()).text_color(state==="CONFIRMED"?green():t.muted)).child(muted("›")));
     }
-    if(!judge.current && !judge.linked.length && !judge.related.length)
+    for(const c of judge.claims){
+      const active=s.state==="running"&&!this.error&&s.current?.index===c.index;
+      const status=active?"Checking":s.completed?.includes(c.index)?"Reported":s.state==="running"?"Assigned":"No verdict";
+      box.child(line().items_start().py(3).child(muted("#"+c.index).w(32))
+        .child(locationLink(text(location(c.file,c.line)).w(this.compact?110:180).truncate().font_medium(),
+          this,"assigned-"+c.index,c.file,c.line))
+        .child(fill().child(paragraph(c.summary||"Claim text unavailable")))
+        .child(text(status).text_color(active?t.accent:t.muted)));
+    }
+    if(judge.current&&!judge.claims.length) add("Checking",[judge.current]);
+    if(!judge.current && !judge.claims.length && !judge.linked.length && !judge.related.length)
       add("Scope",["The runner has not linked a candidate or verdict to this batch."]);
     if(judge.related.length)box.child(muted("Related by file · "+judge.related.length+" "+(judge.related.length===1?"match":"matches")).pt(3));
     for(const [i,c] of judge.related.entries()){
@@ -1739,14 +1874,17 @@ export class Dialog {
   }
 
   timeline(s,r,t){
-    if(!Number.isFinite(s.from)||!Number.isFinite(s.to))return cell("",112);
-    const track=div().w(112).h(6).flex_none().rounded(3).relative();
-    const scale=112/Math.max(1,r.span);
-    const left=Math.min(109,Math.max(0,Math.round(s.from*scale)));
-    const width=Math.min(112-left,Math.max(3,Math.round((s.to-s.from)*scale)));
+    const clock=startClock(s,r.updated);
+    const box=v_flex().w(78).flex_none().gap(2).child(text(clock,12))
+      .tooltip(clock.startsWith("≈")?"Estimated local start":s.started?s.started+" UTC":"");
+    if(!clock||!Number.isFinite(s.from)||!Number.isFinite(s.to))return box;
+    const track=div().w(72).h(4).flex_none().rounded(2).relative();
+    const scale=72/Math.max(1,r.span);
+    const left=Math.min(69,Math.max(0,Math.round(s.from*scale)));
+    const width=Math.min(72-left,Math.max(3,Math.round((s.to-s.from)*scale)));
     const color=s.state==="running"?t.accent:s.state==="done"?green():s.state==="cached"?t.muted:t.blocked;
-    return track.bg(t.raised).tooltip([s.started,s.ended||s.state].filter(Boolean).join(" – ")+" UTC")
-      .child(div().absolute().left(left).top(0).w(width).h(6).rounded(3).bg(color));
+    return box.child(track.bg(t.raised)
+      .child(div().absolute().left(left).top(0).w(width).h(4).rounded(2).bg(color)));
   }
 
   readCoverage(review,cx){
@@ -1917,14 +2055,12 @@ export class Dialog {
       .on_size_change(({width},cx)=>{
         const logical=width/(settings().zoom||1);
         const wide=logical>=880,compact=logical<740;
-        const timelineWide=logical>=1020;
+        const timelineWide=logical>=1150;
         if(wide!==this.widePanel||compact!==this.compact||timelineWide!==this.timelineWide){
           this.widePanel=wide;this.compact=compact;this.timelineWide=timelineWide;cx.notify();
         }
       })
-      .child(line().flex_wrap().child(text(r.target?r.target.repo+"#"+r.target.number:r.project,14).text_color(t.accent)
-          .when(!!r.target,e=>e.id("open-pr").cursor_pointer().hover(s=>s.underline())
-            .on_click((_,cx)=>cx.open_url("https://github.com/"+r.target.repo+"/pull/"+r.target.number))))
+      .child(line().flex_wrap().child(r.target?prLink(r.target.repo+"#"+r.target.number):text(r.project,14))
         .child(text(fixing?"Fix":"Review",13).font_bold().text_color(fixing?green():t.foreground))
         .when(!!r.round,e=>e.child(muted(String(r.round).replace(/^(\d+)(?:-.*)?$/,"Round $1")+" ▾")
           .id("round-history").cursor_pointer().hover(s=>s.text_color(t.accent)).tooltip("Review history · "+r.round)
@@ -1938,18 +2074,11 @@ export class Dialog {
         .when(Number.isFinite(r.span),e=>e.child(muted(r.span+" min in runner"))))
       .child(workflow(r,(title,cx)=>this.openStage(title,r,cx),this))
       .when(!!r.failure,e=>e.child(text(r.failure).text_color(t.blocked)))
-      .child(line().gap(4).border_b(1).border_color(t.border).children(visibleSections(r).map((name,i)=>
-        h_flex().id("section-"+name).h(29).items_center().px(7).gap(4).cursor_pointer()
-          .tooltip(name==="Workflow"&&this.filter?"Show all stages":name==="Findings"&&this.item!=null?"Back to findings":
-            name==="Artifacts"&&this.file?"All files":"Shortcut "+(i+1))
-          .hover(s=>s.bg(t.hover)).text_color(section===name?t.accent:t.muted)
-          .when(section===name,e=>e.font_bold().border_b(2).border_color(t.accent))
-          .on_click((_,cx)=>{
-            if(name==="Findings"&&this.page===name&&this.item!=null){closeSource(this);this.item=null;cx.notify();}
-            else this.select(name,cx);
-          })
-          .child(muted(String(i+1))).child(text(pageLabels[name]??name))
-      )));
+      .child(sectionTabs(visibleSections(r),section,name=>pageLabels[name]??name,(name,cx)=>{
+        if(name==="Findings"&&this.page===name&&this.item!=null){closeSource(this);this.item=null;cx.notify();}
+        else this.select(name,cx);
+      },name=>name==="Workflow"&&this.filter?"Show all stages":name==="Findings"&&this.item!=null?"Back to findings":
+        name==="Artifacts"&&this.file?"All files":null));
     if(this.page==="Findings"&&this.item!=null){
       const f=r.findings.find(x=>x.index===this.item);
       if(f)return panel.child(withSource(this,reading(r,f,this),t));
@@ -1982,7 +2111,7 @@ export class Dialog {
       const counts=visible.some(s=>s.kind==="judge" && judgeInfo(s,r).count!=="—");
       const wide=this.wide&&this.timelineWide!==false,showStage=!this.filter;
       const models=wide && visible.some(s=>s.model||s.effort);
-      const chart=wide && visible.some(s=>s.state!=="cached"&&(r.documents?s.saved:Number.isFinite(s.from)&&Number.isFinite(s.to)));
+      const chart=wide && visible.some(s=>startClock(s,r.updated));
       const columns=displayedColumns(visible,this.compact);
       if(!columns.some(([k])=>this.order===k))this.order=null;
       const head=tableHead()
@@ -1990,7 +2119,7 @@ export class Dialog {
         .child(fill().pl(15).child(text(this.filter?.title==="Judge"?"Files":"Task")))
         .when(counts&&wide,e=>e.child(cell("Judged",53,true)))
         .when(models,e=>e.child(cell("Model · effort",183).pl(7)))
-        .when(chart,e=>e.child(cell(r.documents?"Saved":"Timeline",112)));
+        .when(chart,e=>e.child(cell("Started",78,false,"Local time · ≈ estimated start")));
       for(const [field,label,width] of columns){
         const name=field==="input_tokens"?"Tokens in":label;
         const active=this.order===field;
@@ -2032,32 +2161,41 @@ export class Dialog {
           name.child(text(status,11.5).text_color(ink).font_semibold());
         taskBox.child(name);
         if(!wide){
-          const detail=[model,counts && judge?.count && judge.count!=="—"?judge.workload:""].filter(Boolean).join(" · ");
+          const detail=[startClock(s,r.updated),model,counts && judge?.count && judge.count!=="—"?judge.workload:""].filter(Boolean).join(" · ");
           if(detail)taskBox.child(modelLine(detail).w_full());
         }
         if(this.compact&&s.state!=="cached"){
           const usage=line().gap(8).flex_wrap();
           const measures=tokenColumns.filter(([key])=>Number.isFinite(s[key]));
           for(const [key,label] of measures)
-            usage.child(muted(label+" "+tokens(s[key])).tooltip(tokenTip(label,s[key])));
+            usage.child(line().gap(4).child(muted(label)).child(text(tokens(s[key]),12).font_semibold()).tooltip(tokenTip(label,s[key])));
           if(measures.length)taskBox.child(usage);
         }
-        if(judge?.current&&!this.error)taskBox.child(muted("Now "+judge.current).truncate().text_color(t.accent));
-        else if(this.filter&&judge?.topic&&this.selected!==s.label)taskBox.child(muted((judge.linked.length?"":"Related · ")+scanTitle(judge.topic)).truncate());
+        if(judge&&this.selected!==s.label){
+          const now=judge.current&&!this.error;
+          const claim=judge.subject;
+          const prefix=now?"Now "+judge.current:judge.claims.length&&s.state==="running"?"Assigned":"";
+          const summary=[prefix,claim&&scanTitle(claim)].filter(Boolean).join(" · ");
+          if(summary)taskBox.child(div().text_size(11.5).text_color(now?t.accent:t.muted).truncate()
+            .child(summary).tooltip([prefix,claim].filter(Boolean).join(" · ")));
+          else if(judge.related.length)taskBox.child(muted("Related by file · "+judge.related.length+
+            (judge.related.length===1?" claim":" claims")+" · Assignment unrecorded").truncate());
+        }
         row.when(status==="Running"||this.selected===s.label,e=>e.bg(t.selected))
           .when(showStage,e=>e.child(cell(stageTitle(s.kind),62)))
           .child(text(this.selected===s.label?"▾":"▸").text_color(t.accent)).child(taskBox)
           .when(counts&&wide,e=>e.child(cell(judge&&judge.count!=="—"?judge.count.replace(" judged",""):"",53,true,judge?.workload)))
           .when(models,e=>e.child(modelLine(model).w(183).pl(7)))
-          .when(chart,e=>e.child(s.state==="cached"?cell("",112):r.documents?cell(s.saved?stamp(s.saved):"",112):this.timeline(s,r,t)));
+          .when(chart,e=>e.child(this.timeline(s,r,t)));
         for(const [field,label,width] of columns){
           const number=s[field];
           const time=field==="elapsed_ms";
           const value=s.state==="cached"?"":time?(this.error&&s.state==="running"?"":elapsed(s)):
-            !Number.isFinite(number)?"":field==="cost"?(s.estimate?"≈$":"$")+number.toFixed(number>0&&number<0.1?3:2):tokens(number);
-          const hint=field==="cost"&&s.estimate&&value?"Estimated $"+number.toFixed(6)+" · "+s.estimate.source+" rates per million · input $"+s.estimate.input+" · cache read $"+s.estimate.read+" · output $"+s.estimate.output:
+            !Number.isFinite(number)?(field==="cost"&&s.state!=="running"?"Unpriced":""):field==="cost"?(s.estimate?"≈$":"$")+number.toFixed(number>0&&number<0.1?3:2):tokens(number);
+          const hint=value==="Unpriced"?(s.output_tokens==null?"No charge or token counts recorded":"No charge or matching price recorded"):field==="cost"&&s.estimate&&value?"Estimated $"+number.toFixed(6)+" · "+s.estimate.source+" rates per million · input $"+s.estimate.input+" · cache read $"+s.estimate.read+(s.estimate.write!=null?" · cache write $"+s.estimate.write:"")+" · output $"+s.estimate.output:
             field.endsWith("_tokens")&&value?tokenTip(label,number):value;
-          row.child(cell(value==="—"?"":value,width,true,hint).when(!!value&&!time,e=>e.font_semibold()));
+          row.child(cell(value==="—"?"":value,width,true,hint).when(value==="Unpriced",e=>e.text_color(t.muted).text_size(11)).when(!!value&&value!=="Unpriced",e=>e.font_semibold())
+            .when(time&&s.state==="running",e=>e.text_color(t.accent)));
         }
         content.child(row);
         if(s.topicChecks?.length){
@@ -2072,10 +2210,13 @@ export class Dialog {
         if(this.selected===s.label)content.child(this.jobDetails(s,r,t));
       }
       const {total,totals,reported,partial}=tokenTotals(visible);
+      const live=visible.some(s=>s.state==="running");
+      if(live&&!reported)content.child(muted("No token counts reported yet").py(5)
+        .tooltip("New Herdr Claude jobs report after each response. Other jobs may report only when they finish."));
       if(reported){
         const footer=line().w_full().px(7).py(5).rounded(5).bg(t.raised).flex_wrap()
-          .child(text((this.filter?"Stage":"Total")+" · "+exactTokens(total)+" tokens",13).font_bold())
-          .when(partial,e=>e.child(muted("Partial").tooltip("Some agents did not report all four counts")))
+          .child(text((this.filter?"Stage":"Total")+" · "+exactTokens(total)+" tokens"+(live?" so far":""),13).font_bold())
+          .when(partial&&!live,e=>e.child(muted("Partial").tooltip("Some agents did not report all four counts")))
           .child(fill());
         for(const {label,count,n} of totals)if(n)
           footer.child(line().gap(4).child(muted(label)).child(text(tokens(count)).font_semibold()).tooltip(tokenTip(label,count)));
@@ -2093,6 +2234,7 @@ export class Dialog {
       const byColumn=this.wide&&findings.some(f=>foundBy(f).length);
       const mixed=new Set(findings.map(f=>f.state)).size>1;
       if(findings.length)content.child(tableHead().child(cell("#",42)).child(cell("Finding"))
+        .when(this.wide,e=>e.child(cell("Difficulty",84,false,"Work needed to verify · * runner default")))
         .when(byColumn,e=>e.child(cell("Found by",203)))
         .when(this.wide,e=>e.child(cell("Location",170))).child(cell("Severity",91)).when(mixed,e=>e.child(cell("Verdict",84))));
       for(const f of findings) {
@@ -2103,8 +2245,10 @@ export class Dialog {
           .child(cell("›  "+f.index,42).font_bold().text_color(t.accent))
           .child(v_flex().flex_1().min_w(0)
             .child(paragraph(f.title).text_size(13).font_medium())
+            .when(!this.wide,e=>e.child(difficulty(f,t)))
             .when(!this.wide&&!!full,e=>e.child(locationLink(paragraph(full).text_size(12),this,"file-"+f.index,f.file,f.line)))
             .when(!byColumn&&foundBy(f).length,e=>e.child(credits(["Found by "+foundBy(f).join(" and ")]))))
+          .when(this.wide,e=>e.child(difficulty(f,t).w(84).flex_none()))
           .when(byColumn,e=>e.child(credits(foundBy(f)).w(203).flex_none()))
           .when(this.wide,e=>e.child(locationLink(cell(shortLocation(f.file,f.line),170,false,full),this,"file-"+f.index,f.file,f.line)))
           .child(cell(f.band||"—",91).when(/critical|warning/i.test(f.band),e=>e.font_bold()))
@@ -2183,6 +2327,13 @@ export class Dialog {
   key(e,cx){
     if(e.modifiers.control||e.modifiers.alt||e.modifiers.platform)return;
     const k=e.key;
+    if(this.changes?.pages?.length){
+      const c=this.changes,pages=c.pages;
+      if(/^[1-9]$/.test(k))c.select(pages[Number(k)-1],cx);
+      else if(k==="left"||k==="right")c.select(pages[(pages.indexOf(c.page)+(k==="right"?1:pages.length-1))%pages.length],cx);
+      else return;
+      cx.stop_propagation();return;
+    }
     if(this.p.screen!=="detail")return;
     const pages=visibleSections(this.data);
     const section=this.page==="Configuration"?"Workflow":this.page;
@@ -2201,6 +2352,9 @@ export class Dialog {
     cx.stop_propagation();cx.notify();
   }
   shortcut(mode,cx){
+    if(this.p.screen==="work"){
+      cx.stop_propagation();this.changes.submit?.(mode==="plan"?"plan":"start",cx);return;
+    }
     if(this.p.screen!=="new"||!canReview()||this.voice||this.started)return;
     const query=this.input.value().trim();
     if(!query||query.length>4000)return;
@@ -2210,21 +2364,30 @@ export class Dialog {
   }
   render() {
     const t=theme(),page=this.p.screen;
+    const work=page==="work",history=work&&this.p.archive,detail=work&&this.p.path;
+    const item=this.changes?.item,form=work&&!detail&&!history;
     return v_flex().id("dialog-body").when(!!uiFont,e=>e.font_family(uiFont)).track_focus(this.handle).on_key_down((e,cx)=>this.key(e,cx))
-      .when(page==="new",e=>e.key_context("ReviewComposer").on_action("ws_run",(_,cx)=>this.shortcut("review",cx)).on_action("ws_plan",(_,cx)=>this.shortcut("plan",cx)))
-      .w_full().min_h(0).when(["detail","archive","new"].includes(page),e=>e.h_full())
-      .p(page==="detail"?10:page==="new"?16:13).gap(page==="detail"?4:page==="new"?9:8).bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .when(page==="new"||form,e=>e.key_context("ReviewComposer").on_action("ws_run",(_,cx)=>this.shortcut("review",cx)).on_action("ws_plan",(_,cx)=>this.shortcut("plan",cx)))
+      .w_full().min_h(0).when(["detail","archive","new","work"].includes(page),e=>e.h_full())
+      .p(page==="detail"||detail?10:page==="new"||form?16:13).gap(page==="detail"||detail?4:page==="new"||form?9:8).bg(t.popover).text_color(t.foreground).text_size(12.5)
       .child(line().child(page==="detail"&&this.data?
         fill().child(paragraph((this.data.titleFrom==="slug"?this.data.title.replace(/^\d+-/,"").replaceAll("-"," ").replace(/^./,s=>s.toUpperCase()):
           this.data.title||this.data.project||"Review").replaceAll("\x60",""))
           .font_bold().text_size(16).line_height("21px").when(this.data.titleFrom==="commit",e=>e.tooltip("Reviewed commit · "+this.data.fix?.revision?.slice(0,9)))):
-        text(this.p.job?"Review settings":titles[page],17).font_semibold()).when(page!=="detail"||!this.data,e=>e.child(fill()))
+        detail&&item?fill().child(paragraph(item.title).font_bold().text_size(16).line_height("21px")):
+        text(form?item?"Change settings":"New change":this.p.job?"Review settings":titles[page],17).font_semibold())
+        .when(!(detail&&item)&&!(page==="detail"&&this.data),e=>e.child(fill()))
         .when(page==="detail"&&!!this.data&&(!this.data.documents||!!this.data.roundKey),e=>e.child(this.chatButton()))
         .when(page==="detail"&&!!this.data&&shared("layout")==="agent-workspace-plus",e=>e.child(
           button("dock-review","Show on right",()=>this.dockReview())))
         .when(page==="new",e=>e.child(this.editor.tabs(button,line)))
+        .when(page==="archive"||form&&!item,e=>e.child(button("changes","Changes",()=>show("work",null,"Plan",{archive:true,back:page==="archive"}))))
+        .when(history,e=>e.child(button("new-change","New change",()=>show("work"),true)))
+        .when(!!detail&&!!item?.pr,e=>e.child(button("change-review",item.latest?"New review":"Review PR",()=>show("new",null,"Plan",
+          {target:item.pr,guarantees:item.rules.length?"projects/"+item.key.replace("/","/changes/")+"/guarantees.json":""}))))
+        .when(!!detail&&!!item,e=>e.child(button("resume-change","Continue",()=>show("work",null,"Plan",{item:{key:item.key,title:item.title,pr:item.pr,decision:item.decision,open:item.calls.length,reason:item.reason}}),true)))
         .when(page==="archive",e=>e.child(button("new","New review",()=>show("new"),true)))
-        .child(button("close",this.p.historyOverlay!=null?"Back to reviews":"Close",()=>closeOverlay(this.p.overlay))))
+        .child(button("close",this.p.changeBack?"Back to change":this.p.historyOverlay!=null||history&&this.p.back?"Back to reviews":detail&&this.p.back?"Back to changes":"Close",()=>closeOverlay(this.p.overlay))))
       .when(!!this.chatError&&this.chatError.path===this.path,e=>e.child(text(this.chatError.message).text_color(t.blocked)))
       .when(!!this.error,e=>e.child(text(this.error).text_color(t.blocked)))
       .when(!canReview()&&page==="new",e=>e.child(muted("Select a local workspace to start a review.")))

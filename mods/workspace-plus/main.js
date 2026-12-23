@@ -5,7 +5,7 @@ import {openProgress,pendingReviews,phase} from "./progress.js";
 import {Start, initialFolder, standalone} from "./start.js";
 import {observeTab, toggle, header} from "./split.js";
 import {Permissions,openPermissions} from "./permissions.js";
-import { Dialog, show, uiFont, readRound, openReviewTerminal, focusReviewPane, chatTip } from "./dialog.js";
+import { Dialog, show, uiFont, readRound, yourPR, openReviewTerminal, focusReviewPane, chatTip } from "./dialog.js";
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { agents, checking, exec, focused, panes, openOverlay, home, layout, nextCommand, notify, props, run, settings, setShared, shared, spaces, theme } from "herdr";
@@ -113,7 +113,7 @@ function action(key) {
     return openProgress(current?{path:current}:running.length===1?running[0]:{});
   }
   if(key==="masters")return openPermissions();
-  if (["new","archive","budget"].includes(key)) return show(key);
+  if (["new","archive","budget","work"].includes(key)) return show(key);
   if (key === "terminal") {
     const space = spaces().find(s => s.active);
     const tab = space?.tabs.find(t => t.name === "Terminal" && t.named);
@@ -241,7 +241,7 @@ export default class Desk extends View {
       .on_size_change(({width},cx)=>{const amount=width/settings().zoom;if(amount!==this.barWidth){this.barWidth=amount;cx.notify();}})
       .child(switchView)
       .child(div().flex_1())
-      .when(!standalone(),e=>e.child(tool("new","square-pen","New review"))
+      .when(!standalone(),e=>e.child(tool("work","layers","New change")).child(tool("new","square-pen","New review"))
         .when(node("sidebar")?.hidden||node("sidebar")?.size?.px<160,b=>b.child(tool("archive","clock","Reviews"))))
       .when(!!review&&!chat,e=>e.child(tool("open-review","layers","Open review")));
   }
@@ -281,7 +281,7 @@ export default class Desk extends View {
     this.visibleReviews=entries;
     for(const [i,r] of entries.entries()){
       const id="review-"+i;
-      const label=r.name.split("/").pop();
+      const label=(r.job?.own||yourPR(r.name)?"Your PR · ":"")+r.name.split("/").pop();
       const hide=div().id(id+"-hide").p(4).rounded(5).flex_none().cursor_pointer().text_color(t.muted)
         .tooltip("Hide from sidebar · keep history and chat").accessibility_label("Hide "+label+" from sidebar")
         .hover(e=>e.bg(t.selected).text_color(t.foreground)).on_click((_,cx)=>{

@@ -97,11 +97,12 @@ def check_resize():
 import os, signal
 def resized(*_):
     width = os.get_terminal_size(1).columns
-    print(width, flush=True)
+    # The next SIGWINCH can arrive while a buffered print is still flushing.
+    os.write(1, str(width).encode())
     if width == 108:
         raise SystemExit(0)
 signal.signal(signal.SIGWINCH, resized)
-print('ready', flush=True)
+os.write(1, b'ready')
 signal.alarm(5)
 while True:
     signal.pause()
@@ -211,14 +212,21 @@ esac
             assert json.loads(path.read_text())==old
             info.return_value=True,fixture["head"]
             with patch.object(api.os,"fork",side_effect=AssertionError("must open a terminal instead")):
-                assert api.enqueue(workspace,"review",target,"{}")=={"route":"fix","head":fixture["head"]}
-                try:api.enqueue(workspace,"review",target,json.dumps({"head":"b"*40}))
+                assert api.enqueue(workspace,"loop",target,"{}")=={"route":"fix","head":fixture["head"]}
+                try:api.enqueue(workspace,"loop",target,json.dumps({"head":"b"*40}))
                 except ValueError as e:assert "changed" in str(e)
                 else:raise AssertionError("accepted a stale plan")
             api.enqueue(workspace,"prefill",target,"{}")
             assert prepare.call_args.kwargs["own_plan"]
             assert wait_for("ready")["own"]
             assert (workspace/"flags").read_text().splitlines()==["--ceiling","50","prefill",target]
+
+            with patch.object(api,"current_skills",return_value=True):
+                prepare.return_value=(["--profile","custom","full"],view)
+                api.enqueue(workspace,"review",target,'{"scope":"full"}')
+                wait_for("finished")
+                assert (workspace/"flags").read_text().splitlines()==[
+                    "--ceiling","50","--read-only","--expect-head",fixture["head"],"--profile","custom","full",target]
 
         # A projection for the author's own PR cannot fall through to review workers.
         script="""AUTHOR=dev
@@ -260,6 +268,21 @@ def check_own_session():
                 patch.object(fix_mode,"prepare",return_value=fix) as tree,patch.object(fix_mode,"git",return_value=prefs["head"]), \
                 patch.object(fix_mode,"pending"),patch.object(fix_mode,"finish_rounds"),patch.object(client,"on_hangup"), \
                 patch.object(client.signal,"signal"):
+            # Exercise the actual command handed to the managed session without opening an agent.
+            for app,flags in (("claude",["--effort","high"]),("vibe",["--thinking","high"]),
+                              ("codex",["-c",'model_reasoning_effort="high"'])):
+                plan=dict(model="sample",harness=app,effort="high",prompt="Do the work")
+                result=subprocess.CompletedProcess([],0,json.dumps(plan))
+                with patch.object(client.subprocess,"run",return_value=result) as run:
+                    assert client.start("t1",app,"change","{}")==0
+                    assert run.call_args.args[0][-2:]==["launch","{}"]
+                    cmd=[app]+(["--no-daemon"] if app=="codex" else [])
+                    assert launch_cli.call_args.args[:3]==("t1",app,cmd+["--model","sample",*flags,plan["prompt"]])
+                    launch_cli.reset_mock()
+                    try:client.start("t1","vibe" if app=="claude" else "claude","change","{}")
+                    except SystemExit:pass
+                    else:raise AssertionError("stale lead accepted")
+                    launch_cli.assert_not_called()
             def start(head):
                 return client.start("t1","claude","fix",target,json.dumps({**prefs,"head":head}))
             for is_own,head in ((False,prefs["head"]),(True,"b"*40)):

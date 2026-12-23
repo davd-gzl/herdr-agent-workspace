@@ -207,8 +207,29 @@ const widget=()=>{
   }});
   return obj;
 };
+{
+  const urls=[];
+  const {prLink,activeChange,checkAuthor,yourPR}=new Function("theme","h_flex","panes","terminals","shared",dialog+
+    ";return {prLink,activeChange,checkAuthor,yourPR}")(()=>({}),widget,()=>[{tab:"a",terminal:"t1",app:"claude"}],
+      ()=>[{address:"t1",state:"live"}],()=>({key:"demo/task",pr:"example/project#45",terminal:"t1"}));
+  const checked=[];
+  const lookup=async (op,key)=>{checked.push([op,key]);return {own:key.endsWith("#45")};};
+  for(const key of ["example/project#45","Example/project#45","example/project#46","branch"]){
+    checkAuthor(key,cx,lookup);
+    await task;
+  }
+  assert.deepEqual(checked,[["author","example/project#45"],["author","example/project#46"]]);
+  assert.equal(yourPR("example/project#46"),false);
+  prLink("example/project#45");
+  assert.ok(copy.includes("Open your PR · example/project#45"));
+  clicks.get("open-pr")(null,{open_url:url=>urls.push(url)});
+  assert.deepEqual(urls,["https://github.com/example/project/pull/45"]);
+  assert.equal(activeChange("demo/task","").tab,"a");
+  assert.equal(activeChange("","https://github.com/example/project/pull/45").tab,"a");
+  assert.equal(activeChange("demo/other","generic title"),undefined);
+}
 const terminalClicks=[];
-const ui={...api,chatTip:()=>"Open",openReviewTerminal:(_,path)=>terminalClicks.push(path),sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
+const ui={...api,yourPR:()=>false,chatTip:()=>"Open",openReviewTerminal:(_,path)=>terminalClicks.push(path),sessionDetails:new Function(dialog+";return sessionDetails")(),layout:()=>null,View:class {},spaces:()=>[],show:(...args)=>openedPages.push(args),
   h_flex:widget,v_flex:widget,div:widget,svg:widget,settings:()=>({}),phase};
 const Desk=new Function(...Object.keys(ui),load("main").replace("default class","class")+";return Desk")(...Object.values(ui));
 // The button belongs to the linked pane. The terminal view uses the same
@@ -268,6 +289,14 @@ const fixture=reviewData({...early,stage:"Design judge ended",active:false,title
   documents:{"plan.md":"**Options:**\n1. **First** Check this.","design-comment.md":"Verdict: COMMENT"},
   steps:[{name:"Plan",state:"done",cost:1},{name:"Design judge",state:"done",cost:2}]});
 assert.equal(fixture.recordedUSD.amount,3);
+{
+  const clock=new Function(dialog+";return startClock")();
+  const when=new Date(2026,9,5,13,14,15);
+  const started=when.toISOString().slice(11,19);
+  assert.equal(clock({started},when.getTime()),"13:14:15");
+  assert.equal(clock({saved:when.getTime()/1000+9,elapsed_ms:9000}),"≈13:14:15");
+  assert.equal(clock({started,state:"cached"}),"");
+}
 {
   const {displayedColumns,activity,sessionDetails}=new Function("elapsed",dialog+
     ";return {displayedColumns,activity,sessionDetails}")(elapsed);
@@ -426,17 +455,40 @@ assert.equal(linked.topic,"Check passed");
 assert.equal(linked.count,"1 judged");
 assert.equal(judgeInfo({...batch,name:"file.ts:3:second"},{}).role,"Second pass");
 assert.equal(judgeInfo({...batch,name:"file.ts:3:settle"},{}).role,"Tie-break");
-const {progressCall,progressResult}=await import("../adapters/judge-progress.mjs");
+const {progressCall,progressResult,usageStream,usageResult}=await import("../adapters/judge-progress.mjs");
+{
+  const events=[],log=line=>events.push(line);
+  const args=["-p","--output-format","json"];
+  assert.equal(usageStream("codex",args,"job",log),undefined);
+  const read=usageStream("claude",args,"job",log);
+  assert.deepEqual(args,["-p","--output-format","stream-json","--verbose"]);
+  const message=(id,n)=>JSON.stringify({type:"assistant",message:{id,content:"private",usage:{
+    input_tokens:2,cache_creation_input_tokens:4,cache_read_input_tokens:12,output_tokens:n,other:1}}})+"\n";
+  const first=message("private-id",4);
+  assert.equal(read("partial\n"+first.slice(0,11)),"");
+  read(first.slice(11)+first+message("private-id",6)+message("second",5));
+  assert.equal(events.length,3);
+  assert.deepEqual(JSON.parse(events.at(-1).slice(15)),{label:"job",input_tokens:4,
+    cache_creation_input_tokens:8,cache_read_input_tokens:24,output_tokens:11});
+  const result=JSON.stringify({type:"result",usage:{output_tokens:18},result:"private ✓"});
+  assert.equal(read(result),"");
+  assert.equal(read("\n"),result);
+  usageResult("job","claude",JSON.parse(result).usage,log);
+  assert.deepEqual(JSON.parse(events.at(-1).slice(15)),{label:"job",output_tokens:18});
+  usageResult("job","codex",{input_tokens:200,cached_input_tokens:90},log);
+  assert.deepEqual(JSON.parse(events.at(-1).slice(15)),{label:"job",input_tokens:110,cache_read_input_tokens:90});
+  assert.ok(!events.join("").includes("private"));
+}
 const {mkdtempSync,writeFileSync,rmSync}=await import("node:fs");
 const {tmpdir}=await import("node:os");
 const scratch=mkdtempSync(tmpdir()+"/judge-check-");
 try{
   const job={...jobs[0],state:"running"}, log=[];
-  const opts={label:job.label,judgeBatch:{name:"judge-g1",cs:[1,2,3,4,5,6].map(index=>({index,file:"src/first.ts",line:index*10}))}};
+  const opts={label:job.label,judgeBatch:{name:"judge-g1",cs:[1,2,3,4,5,6].map(index=>({index,file:"src/first.ts",line:index*10,summary:"Private claim "+index}))}};
   const say=line=>log.push("10:00:00 "+line);
   function snapshot(state="running"){
     const row={...job,state};
-    judgeCounts([row],null,log.join("\n"));
+    judgeCounts([row],null,log.join("\n"),[...opts.judgeBatch.cs,{...opts.judgeBatch.cs[5],summary:"Different claim"}]);
     return judgeInfo(row,{});
   }
   const run=progressCall(async body=>{
@@ -448,6 +500,9 @@ try{
     await new Promise(resolve=>setTimeout(resolve,1150));
     assert.equal(snapshot().count,"2/6");
     assert.equal(snapshot().current,"#6 · first.ts:60");
+    assert.equal(snapshot().subject,"Private claim 6");
+    assert.ok(!log.join("").includes("Private claim"));
+    assert.equal(snapshot().claims.length,6);
     assert.equal(snapshot("stopped").current,null);
     writeFileSync(file,JSON.stringify({done:[2],current:7}));
   },"Instructions",scratch,opts,say);
@@ -457,6 +512,7 @@ try{
   say("start "+job.label+" on example");
   assert.equal(snapshot().current,null);
   assert.equal(snapshot().count,"—/6");
+  assert.equal(snapshot().claims.length,0);
   progressResult(opts,{verdicts:[4,1,6,6,9].map(index=>({index,state:"REFUTED"}))},say);
   assert.equal(snapshot("done").count,"3/6");
   assert.equal(snapshot("done").current,null);
@@ -515,6 +571,22 @@ const example=blocks("**Problem:** Example\n\n<details><summary>Steps</summary>\
 assert.equal(example[0].title,"Problem:");
 assert.equal(example[2].summary,"Steps");
 assert.equal(blocks(example[2].body)[0].code,"  x");
+{
+  const modelMenu=new Function(load("editor")+";return modelMenu")();
+  const old={harness:"claude",model:"claude-opus-5-9",lead:true};
+  const cfg={models:{main:{...old,supersededBy:"next"},max:{...old,effort:"max"},
+    next:{...old,model:"claude-opus-5-10"},nextMax:{...old,model:"claude-opus-5-10",effort:"max"},
+    light:{...old,model:"claude-sonnet-5-9"}}};
+  const menu=modelMenu(cfg);
+  for(const role of ["orchestrator","review_finder","review_verifier","plan","build"]){
+    assert.deepEqual(menu.models(role).map(([key])=>key),["next","light"]);
+  }
+  assert.equal(menu.canonical("main"),"main");
+  assert.equal(menu.canonical("max"),"main");
+  delete cfg.models.next;
+  delete cfg.models.nextMax;
+  assert.deepEqual(modelMenu(cfg).models("plan").map(([key])=>key),["main","light"]);
+}
 const ReviewEditor=new Function("InputState",load("editor")+";return ReviewEditor")({new:()=>({on(){}})});
 const testCfg={defaults:{},models:{one:{lead:true,model:"example",harness:"claude"}},efforts:{},
   plans:{"":{},small:{orchestrator:{key:"one"}}}};
@@ -775,7 +847,7 @@ clicks.get("all-bounds")({},cx);
 assert.equal(sheet.onlyGaps,false);
 {
   const data={items:[
-    {state:"Partial",rule:"Retries are bounded",why:"Only one case ran",next:"Measure retries",refs:[["queue.py",3]]},
+    {state:"Partial",rule:"Retries are bounded",why:"Only one case ran",next:"Measure retries",files:["queue.py","queue.py","lib/backoff.py"],refs:[["queue.py",3]]},
     {state:"Test cited",rule:"Jobs are ordered",refs:[["queue.py",10]]}],
     files:[{kind:"code",path:"queue.py",added:4,ids:[0,1],functions:[
       {name:"submit",line:1,end:5,added:1,ids:[0]},
@@ -783,16 +855,17 @@ assert.equal(sheet.onlyGaps,false);
       {name:"take",line:9,end:14,added:1,ids:[1]}]}],
     tasks:[{unit:"Check other callers",open:true}],catalog:[],tests:[]};
   const index=new Function(dialog+";return coverageStats")()(data);
-  assert.equal(index.gaps,1);
+  assert.equal(index.gaps,2);
   assert.equal(index.tasks,1);
   assert.equal(index.missing,1);
   assert.equal(index.changed.length,3);
   sheet.data.coverage=data;
   const render=()=>{copy.length=0;sheet.detail();};
   sheet.select("Plan",cx);render();
-  assert.ok(copy.includes("1 open check · 1 open task"));
+  assert.ok(copy.includes("2 open checks · 1 open task"));
   clicks.get("coverage")({},cx);render();
-  assert.ok(copy.includes("Retries are bounded")&&!copy.includes("Jobs are ordered"));
+  assert.ok(copy.includes("Retries are bounded")&&copy.includes("Jobs are ordered"));
+  assert.ok(copy.includes("Also in")&&copy.includes("backoff.py")&&copy.includes("Test cited · run missing"));
   assert.ok(copy.includes("Why")&&copy.includes("To verify")&&clicks.has("path-rule-0-0"));
   clicks.get("coverage-Unmapped")({},cx);render();
   assert.ok(copy.includes("poll")&&!copy.includes("submit")&&!copy.includes("Why open"));
@@ -914,6 +987,22 @@ assert.ok(copy.includes("Cache read")&&copy.includes("Cache write"));
 assert.ok(copy.includes("Total · 424,878 tokens")&&copy.includes("Partial"));
 assert.ok(timelineIcons.includes("icons/claude.svg"));
 {
+  const original=sheet.data;
+  sheet.data={...original,stages:[{kind:"find",label:"find-a",state:"running",started:"12:34:56"}]};
+  copy.length=0;sheet.detail();
+  assert.ok(copy.includes("No token counts reported yet"));
+  Object.assign(sheet.data.stages[0],sampleUsage);
+  copy.length=0;sheet.detail();
+  assert.ok(copy.includes("Total · 424,878 tokens so far"));
+  sheet.data={...original,findings:[1,2,3,null].map((difficulty,i)=>({difficulty,title:"Finding "+i,
+    index:i+1,state:"CONFIRMED",band:"Nit"}))};
+  sheet.select("Findings",cx);
+  copy.length=0;sheet.detail();
+  for(const label of ["Easy","Medium","Hard","Medium*"])assert.ok(copy.includes(label),label);
+  sheet.data=original;
+  sheet.select("Workflow",cx);
+}
+{
   const before=sheet.data;
   const label="find:bound-1:topic1+topic2@example";
   sheet.data={...before,stages:[{kind:"find",label,state:"running",topicTitle:"Message ordering",
@@ -943,9 +1032,9 @@ const panelUI={...ui,modelName:new Function(dialog+";return modelName")(),jobSta
 const Side=new Function(...Object.keys(panelUI),panel+";return ReviewPanel")(...Object.values(panelUI));
 const side=Object.assign(Object.create(Side.prototype),{token:JSON.stringify(state["workspace.reviewPanel"]={run:"linked"}),row:{
   ...early,active:false,stage:"Needs decision",documents:{"plan.md":"**Your call:** which option? Context."},
-  steps:[{name:"Plan",state:"done",tokens:{input_tokens:22,output_tokens:700}}]}});
+  steps:[{name:"Plan",state:"done",tokens:{input_tokens:22,cache_read_input_tokens:300,output_tokens:700}}]}});
 clicks.clear();copy.length=0;side.render({});
-assert.ok(copy.includes("Which option?")&&copy.includes("22 in · 700 out"));
+assert.ok(copy.includes("Which option?")&&copy.includes("1022 tokens"));
 assert.equal(copy.filter(x=>x==="Plan").length,1);
 side.row.steps.push({name:"Design judge",state:"done"});
 copy.length=0;side.render({});
@@ -1097,6 +1186,79 @@ assert.ok(!clicks.has("review-0-chat")&&clicks.has("rp-chat"));
   profile.review_drafter={key:"one",effort:"high"};
   render();
   assert.ok(!controls.has("lead-stages")&&labels.includes("Draft"));
+
+  // Add profiles and roles through the Skills response alone.
+  cfg.native=true;
+  cfg.prefill=true;
+  cfg.stageParents={orchestrator:null,review_planner:"orchestrator",review_finder:null,
+    review_reflector:"review_verifier",review_verifier:null,review_drafter:"orchestrator",review_new_stage:null};
+  cfg.leadStages=["orchestrator","review_planner","review_drafter"];
+  cfg.models={...cfg.models,other:{model:"test-model",harness:"vibe",levels:["low","high"],lead:true},
+    worker:{model:"worker-only",harness:"custom",lead:false}};
+  form.check=()=>{};
+  render();
+  assert.ok(controls.has("model-review_planner-other"));
+  assert.ok(!controls.has("model-review_planner-worker")&&controls.has("model-review_new_stage-worker"));
+  const click=id=>controls.get(id)(null,{...cx,stop_propagation(){}});
+  click("profile-all:other");
+  assert.deepEqual(Object.keys(form.run.stages),Object.keys(cfg.stageParents));
+  assert.ok(Object.values(form.run.stages).every(s=>s.key==="other"));
+  assert.deepEqual(form.run.finders,[]);
+  assert.equal(form.run.judgeScope,"off");
+  assert.equal(form.run.roles,"off");
+  render();
+  assert.ok(controls.has("lead-stages")&&!labels.includes("Plan")&&!labels.includes("Draft"));
+  click("effort-orchestrator-low");
+  assert.deepEqual(form.run.stages.review_planner,{key:"other",effort:"low"});
+  assert.deepEqual(form.run.stages.review_drafter,form.run.stages.review_planner);
+  click("profile-all:other");
+  render();
+  click("lead-stages");
+  render();
+  assert.ok(controls.has("effort-review_planner-low")&&!controls.has("effort-review_planner-xhigh"));
+  click("effort-review_planner-low");
+  assert.equal(form.run.stages.review_planner.effort,"low");
+  assert.equal(form.run.stages.review_drafter.effort,undefined);
+  const Changes=new Function(...Object.keys(libs),load("editor")+"\n"+load("changes")+";return Changes")(...Object.values(libs));
+  const change=Object.assign(Object.create(Changes.prototype),{input:{value:()=>"Write tests"},path:"auto",
+    action:"plan",panel:"default",expanded:{},useLead:false,review:"",stages:{},cfg:{models:cfg.models,actions:{plan:"Plan"},paths:{auto:"Auto"},
+      stages:{plan:{label:"Lead",key:"one",children:{research:"Research"}},
+        build:{label:"Build + Test",key:"one",children:{tests:"Tests"}},
+        fix_review:{label:"Review",key:"one"},"fix_review.also.0":{label:"Review 2",key:"other",parent:"fix_review"}},panels:["default"]}});
+  controls.clear();
+  change.render(ui);
+  click("model-plan-other");
+  change.render(ui);
+  click("effort-plan-low");
+  assert.deepEqual(change.stages,{plan:{key:"other",effort:"low"}});
+  const refresh=()=>{controls.clear();change.render(ui);};
+  assert.ok(!controls.has("model-research-other"));
+  click("group-plan");click("group-build");click("group-fix_review");refresh();
+  assert.ok(!controls.has("model-fix_review-other"));
+  click("model-research-other");click("model-tests-other");refresh();
+  assert.equal(change.request("Task").stages.research.key,"other");
+  click("model-research-");click("model-build-");refresh();
+  assert.ok(change.useLead&&!change.stages.research);
+  assert.equal(change.request("Task").stages.tests.key,"other");
+  const sends=[];
+  const context={notify(){},spawn:fn=>fn(this)};
+  change.cfg.members={default:[{key:"other",effort:"high",family:"other"}]};
+  change.planning="all";
+  ui.start=async req=>sends.push(req);
+  refresh();
+  click("planning-lead");
+  refresh();
+  change.submit("plan",context);
+  change.submit("start",context);
+  assert.deepEqual(sends.map(r=>[r.action,r.planning]),[["plan","lead"]]);
+  change.busy=false;
+  click("planning-all");
+  refresh();
+  change.submit("start",context);
+  assert.deepEqual([sends[1].action,sends[1].planning],["start","all"]);
+  change.path="hotfix";refresh();
+  assert.ok(!controls.has("group-build")&&!controls.has("group-fix_review"));
+  assert.deepEqual(change.request("Task").stages,{plan:{key:"other",effort:"low"}});
 }
 
 {

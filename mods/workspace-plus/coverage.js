@@ -4,7 +4,9 @@ import {theme,settings} from "herdr";
 
 // Count a property once, even when several finders or locations mention it.
 const priority=["Contradicted","Unverified","Partial","Inspected","Test cited","Verified"];
-const attention=item=>priority.indexOf(item.state)<3;
+const attention=item=>item.state!=="Verified";
+const rank=item=>priority.indexOf(item.state);
+const statusLabel=state=>({"Test cited":"Test cited · run missing",Inspected:"Review note only",Unverified:"No result",Contradicted:"Check failed"}[state]??state);
 const countLabel=(n,one,many=one+"s")=>n+" "+(n===1?one:many);
 const baseName=f=>f.split("/").pop();
 const distinct=values=>[...new Set(values)];
@@ -23,31 +25,36 @@ export function coverageStats(data){
   const tasks=data.tasks.filter(task=>task.open).length;
   const tests=code.reduce((n,f)=>n+(f.hit??0)+(f.miss??0),0);
   const hits=code.reduce((n,f)=>n+(f.hit??0),0);
-  return {code,changed,missing,gaps,tasks,tests,hits,firstGap:data.items.find(attention)};
+  return {code,changed,missing,gaps,tasks,tests,hits,firstGap:data.items.filter(attention).sort((a,b)=>rank(a)-rank(b))[0]};
 }
 
 export function coverageView(data,view,ui){
   const {text,muted,fill,line,scroll,paragraph,prose,separator,locationLink,button}=ui;
   const t=theme(),stats=coverageStats(data);
   const narrow=!view.wide;
-  const mode=view.coverageFilter??(stats.gaps||stats.tasks?"Needs attention":"All");
+  const mode=view.coverageFilter??(stats.gaps||stats.tasks?"Needs attention":stats.missing?"Unmapped":"All");
   const focus=mode==="Needs attention",unmapped=mode==="Unmapped";
   const byId=id=>data.items[id];
   const issues=group=>(group.ids??[]).filter(id=>attention(byId(id))).length;
+  const order=group=>(group.ids??[]).reduce((best,id)=>{
+    const item=byId(id);
+    return Math.min(best,item===stats.firstGap?-1:rank(item));
+  },priority.length);
   const noRule=f=>(f.functions??[]).filter(fn=>(fn.added||fn.removed)&&!fn.ids?.length);
   const groups=data.files.filter(f=>f.kind==="code"||f.ids?.length);
   const visible=groups.filter(f=>unmapped?noRule(f).length:
-    !focus||issues(f)).sort((a,b)=>issues(b)-issues(a)||noRule(b).length-noRule(a).length||a.path.localeCompare(b.path));
-  const project=data.items.filter(x=>x.project&&(!focus||attention(x)));
+    !focus||issues(f)).sort((a,b)=>order(a)-order(b)||issues(b)-issues(a)||noRule(b).length-noRule(a).length||a.path.localeCompare(b.path));
+  const project=data.items.filter(x=>x.project&&(!focus||attention(x))).sort((a,b)=>rank(a)-rank(b));
   const showProject=!unmapped&&(project.length||stats.tasks||!focus);
-  const chosen=showProject&&view.coverageFile==="project"?null:
+  const topProject=focus&&!view.coverageFile&&stats.firstGap?.project&&!stats.firstGap.refs?.length;
+  const chosen=showProject&&(view.coverageFile==="project"||topProject)?null:
     visible.find(f=>f.path===view.coverageFile)??visible[0];
   const box=v_flex().min_h(0).h_full().flex_1().gap(6).pt(3);
   const top=line().w_full().py(3).gap(5).flex_wrap().min_h(32);
   for(const filter of ["Needs attention","All","Unmapped"]){
     const active=mode===filter;
-    const n=filter==="Needs attention"?stats.gaps:filter==="All"?data.items.length:stats.missing;
-    const label=({"All":"All rules","Unmapped":"Unmapped functions"}[filter]??filter)+(n?"  "+n:"");
+    const n=filter==="Needs attention"?stats.gaps+stats.tasks:filter==="All"?data.items.length:stats.missing;
+    const label=({"All":"All rules","Unmapped":"Functions without rules"}[filter]??filter)+(n?"  "+n:"");
     top.child(button("coverage-"+filter,label,(_,cx)=>{
       view.coverageFilter=filter;view.coverageFile=null;view.coverageFold=new Set();cx.notify();
     },active).h(27).tooltip(filter==="Unmapped"?"Changed functions with no linked bound":filter==="All"?"All recorded properties":"Open or disputed properties"));
@@ -93,20 +100,20 @@ export function coverageView(data,view,ui){
     }
     const needs=issues(f);
     const info=f.deleted?"Removed":unmapped?countLabel(noRule(f).length,"function"):
-      needs?needs+" of "+ids.length+" open":ids.length?countLabel(ids.length,"rule"):"No bound";
+      needs?needs+" of "+ids.length+" open":ids.length?countLabel(ids.length,"rule"):"No rule";
     const upper=line().w_full().gap(4).child(fill().child(paragraph(label).font_semibold()))
       .child(text(info,12).text_color(needs&&!unmapped?tone("Partial",t):t.muted));
     const changed=(f.functions??[]).filter(fn=>fn.added||fn.removed);
     const metric=changed.length?(changed.length-noRule(f).length)+"/"+changed.length+" changed functions linked":"";
     row.tooltip([f.path,...tips].join(" · ")).child(v_flex().flex_1().min_w(0).gap(4).child(upper)
-      .when(!narrow&&!unmapped&&!!metric,e=>e.child(muted(metric)))
+      .when(!narrow&&!unmapped&&stats.code.length>1&&!!metric,e=>e.child(muted(metric)))
       .when(!!ids.length&&!unmapped,e=>e.child(graph)));
     list.child(row);
   }
   if(!narrow&&visible.length&&!unmapped){
     const legend=line().gap(9).flex_wrap().px(7).py(6);
     for(const state of priority)if(visible.some(f=>f.ids?.some(id=>byId(id).state===state)))
-      legend.child(line().gap(4).child(div().size(7).rounded(4).bg(tone(state,t))).child(muted(state)));
+      legend.child(line().gap(4).child(div().size(7).rounded(4).bg(tone(state,t))).child(muted(statusLabel(state))));
     list.child(legend);
   }
   if(chosen&&!unmapped&&!narrow){
@@ -120,13 +127,26 @@ export function coverageView(data,view,ui){
       .child(text(label,12).font_semibold().line_height("22px").w(66).text_color(ink))
       .child(fill().child(prose(key,String(value),t,view).max_w("100%"))));
   };
+  function scope(files,key,refs=[]){
+    const linked=new Set([chosen?.path,...refs.map(([path])=>path)]);
+    const paths=distinct((Array.isArray(files)?files:[files]).filter(p=>typeof p==="string"&&p&&!linked.has(p)));
+    if(!paths.length)return;
+    const row=line().flex_wrap().gap(7).px(6)
+      .child(text(refs.length?"Also in":"Applies to",12).font_semibold().w(66).text_color(t.muted));
+    for(const [i,path] of paths.entries()){
+      const label=paths.some(p=>p!==path&&baseName(p)===baseName(path))?path:baseName(path);
+      if(data.files.some(f=>f.path===path&&!f.deleted))row.child(link(path,1,key+"-"+i,label));
+      else row.child(text(label,12).tooltip(path));
+    }
+    pane.child(row);
+  }
   let sharedReason;
   function property(item,key){
     const color=tone(item.state,t);
     fold(key,true,(open,toggle)=>{
       const head=makeRow(key,false,toggle).items_start().py(3).gap(6)
         .child(muted(open?"▾":"▸")).child(fill().child(paragraph(item.rule.replaceAll("\x60","")).font_bold()))
-        .when(!sharedReason||!attention(item),e=>e.child(text(item.state,12).font_semibold().text_color(color)
+        .when(!sharedReason||!attention(item),e=>e.child(text(statusLabel(item.state),12).font_semibold().text_color(color)
           .tooltip(item.why||"Check recorded for this revision")));
       pane.child(head);
       if(!open)return;
@@ -148,20 +168,16 @@ export function coverageView(data,view,ui){
       }
       if(item.refs.length||item.who||item.related?.length)pane.child(more);
       if(!item.refs.length&&item.source)field("Source",item.source,key+"-src");
-      if(item.files?.length)field("Scope",item.files.join(", "),key+"-scope");
-      field("Evidence",item.evidence,key+"-e");
-      if(attention(item)||item.state==="Inspected"){
+      scope(item.files,key+"-scope",item.refs);
+      if(attention(item)){
         if(item.why!==sharedReason)field("Why",item.why,key+"-why",color);
         field("To verify",item.next,key+"-next",t.accent);
       }else if(item.todo&&!/^none\.?$/i.test(item.todo))field("Limits",item.todo,key+"-limits");
+      if(item.evidence!==item.why&&item.evidence!==item.next)field("Evidence",item.evidence,key+"-e");
       for(const [j,p] of (item.proposed??[]).entries())field("Proposed",[p.tool,p.obligation,p.assumptions].filter(Boolean).join(" · "),key+"-p"+j);
       for(const [j,run] of (item.runs??[]).entries())
         field("Check",[run.result,run.command,run.version,run.head?.slice(0,9),run.assumptions].filter(Boolean).join(" · "),key+"-r"+j);
       if(view.coverageFold?.has(key+"-more")){
-        if(item.state==="Test cited"){
-          field("Why",item.why,key+"-why");
-          field("To verify",item.next,key+"-next",t.accent);
-        }
         for(const [j,bound] of item.notes.entries()){
           if(bound.guards!==item.rule)field("Rule",bound.guards,key+"-n"+j);
           for(const [k,rep] of (bound.reports??[]).entries()){
@@ -183,7 +199,7 @@ export function coverageView(data,view,ui){
     if(f.hit||f.miss)info.child(muted("Tests "+(f.hit??0)+"/"+((f.hit??0)+(f.miss??0))));
     pane.child(info).child(separator());
     const reasons=distinct((f.ids??[]).map(byId).filter(attention).map(x=>x.why));
-    if(!unmapped&&reasons.length===1&&issues(f)>1){
+    if(!unmapped&&reasons.length===1&&reasons[0]&&issues(f)>1){
       sharedReason=reasons[0];
       field("Why open",sharedReason,"shared-reason",tone("Partial",t));
       pane.child(separator());
@@ -191,8 +207,8 @@ export function coverageView(data,view,ui){
     if(f.deleted)pane.child(muted("File removed in this revision."));
     else if(!f.functions)pane.child(muted("Function ranges unavailable for this revision."));
     const scopes=[...(f.functions??[])];
-    if(f.other?.length)scopes.push({name:"File scope",ids:distinct(f.other)});
-    scopes.sort((a,b)=>issues(b)-issues(a)||(a.line??0)-(b.line??0));
+    if(f.other?.length)scopes.push({name:"Elsewhere in this file",ids:distinct(f.other)});
+    scopes.sort((a,b)=>order(a)-order(b)||issues(b)-issues(a)||(a.line??0)-(b.line??0));
     const used=new Set();
     for(const [j,fn] of scopes.entries()){
       const ids=(fn.ids??[]).filter(id=>!focus||attention(byId(id))).sort((a,b)=>priority.indexOf(byId(a).state)-priority.indexOf(byId(b).state));
@@ -207,7 +223,7 @@ export function coverageView(data,view,ui){
         else if(fn.line)bar.child(muted("Unchanged"));
         if(fn.hit||fn.miss)bar.child(muted("Tests "+(fn.hit??0)+"/"+((fn.hit??0)+(fn.miss??0))));
         if(ids.length)bar.child(muted(countLabel(ids.length,"rule")));
-        else if(!unmapped)bar.child(muted("No bound"));
+        else if(!unmapped)bar.child(muted("No rule"));
         pane.child(bar);
         if(!open)return;
         for(const id of ids)if(!used.has(id)){
@@ -215,14 +231,14 @@ export function coverageView(data,view,ui){
         }
       });
     }
-    if(unmapped)pane.child(paragraph("No bound links to these functions. Open a line range to inspect the change.").text_color(t.muted).px(6));
+    if(unmapped)pane.child(paragraph("Open a function to see what changed. No rule was recorded for these edits.").text_color(t.muted).px(6));
   }else if(showProject){
     for(const [i,item] of project.entries())property(item,"project-"+i);
     const tasks=data.tasks.filter(task=>!focus||task.open).sort((a,b)=>Number(b.open)-Number(a.open));
     if(tasks.length)pane.child(title("Review tasks",tasks.length));
     for(const [i,task] of tasks.entries()){
       pane.child(paragraph(task.unit||task.section).font_bold().px(6));
-      field("Scope",task.files?.map(baseName).join(", "),"task-files"+i);
+      scope(task.files,"task-files"+i);
       field("Gap",task.why,"task-why"+i);
       field("Follow-up",task.settled,"task-end"+i);
       pane.child(separator());
@@ -245,7 +261,7 @@ export function coverageView(data,view,ui){
     }
   }else pane.child(paragraph(unmapped?"No unmapped functions in the available source.":"No open checks recorded."));
   if(narrow){
-    box.child(v_flex().w_full().flex_none().h(Math.min(186,66+visible.length*47)).child(list))
+    box.child(v_flex().w_full().flex_none().h(Math.min(186,34+visible.length*47+(showProject?34:0))).child(list))
       .child(separator()).child(pane);
   }else box.child(h_flex().flex_1().min_h(0).gap(10)
     .child(v_flex().h_full().w("30%").flex_none().border_r(1).border_color(t.border).child(list))

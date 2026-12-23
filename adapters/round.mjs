@@ -21,10 +21,10 @@ function vibeUsage(dir,charges,rates) {
     if(m.cost===0)delete m.cost;
     if(m.session)jobs.set(m.session,jobs.has(m.session)?null:m);
   }
-  if(!jobs.size)return;
+
   const folder=path.join(dir,"vibe"), exports=new Map();
   try {
-    if(!fs.lstatSync(folder).isDirectory())return;
+    if(jobs.size&&fs.lstatSync(folder).isDirectory())
     for(const entry of fs.readdirSync(folder,{withFileTypes:true})){
       if(!entry.isDirectory())continue;
       try{
@@ -35,7 +35,7 @@ function vibeUsage(dir,charges,rates) {
         if(job && job.model===config?.active_model)exports.set(job,exports.has(job)?null:{usage,cost_usd});
       }catch{ /* incomplete export */ }
     }
-  }catch{return;}
+  }catch{ /* archived rounds may omit exports */ }
   for(const [job,data] of exports){
     if(!data)continue;
     if(job.cost==null&&Number.isFinite(data.cost_usd)&&data.cost_usd>0)job.cost=data.cost_usd;
@@ -43,10 +43,25 @@ function vibeUsage(dir,charges,rates) {
     if(![total,read,out].every(n=>Number.isSafeInteger(n)&&n>=0)||total<read)continue;
     const fresh=total-read;
     job.usage={input_tokens:fresh,cache_read_input_tokens:read,output_tokens:out};
-    const rate=rates[job.model]??list[job.model];
-    if(job.cost!=null||!rate||![rate.in,rate.read,rate.out].every(Number.isFinite))continue;
-    job.cost=(fresh*rate.in+read*rate.read+out*rate.out)/1e6;
-    job.estimate={input:rate.in,read:rate.read,output:rate.out,source:rates[job.model]?"workspace":"Mistral list"};
+  }
+  for(const job of charges){
+    if(job.cached||job.cost!=null||!job.usage)continue;
+    const rate=rates[job.model]??(job.harness==="vibe"?list[job.model]:null);
+    if(!rate)continue;
+    const u=job.usage;
+    const read=u.cache_read_input_tokens??u.cached_input_tokens??0;
+    const write=u.cache_creation_input_tokens??u.cache_write_input_tokens??0;
+    const input=u.input_tokens-(job.harness==="codex"&&u.cached_input_tokens!=null?read:0);
+    const output=u.output_tokens;
+    if(![input,read,write,output].every(n=>Number.isSafeInteger(n)&&n>=0)||input+read+write+output===0)continue;
+    const hour=u.cache_creation?.ephemeral_1h_input_tokens;
+    const short=u.cache_creation?.ephemeral_5m_input_tokens;
+    const split=[hour,short].every(n=>Number.isSafeInteger(n)&&n>=0)&&hour+short===write&&rate.write==null;
+    const writes=split?[[hour,rate.write_1h],[short,rate.write_5m]]:[[write,rate.write]];
+    const parts=[[input,rate.in],[read,rate.read],...writes,[output,rate.out]].filter(([n])=>n);
+    if(!parts.every(([,rate])=>Number.isFinite(rate)&&rate>=0))continue;
+    job.cost=parts.reduce((sum,[n,rate])=>sum+n*rate,0)/1e6;
+    job.estimate={input:rate.in,read:rate.read,write:rate.write,output:rate.out,source:rates[job.model]?"workspace":"Mistral list"};
   }
 }
 // Only discovery needs to walk the archive. Match findRounds' directory
@@ -141,17 +156,24 @@ if (key==="active-logs") {
     const result=record("result.json");
     const models=record("models.json")??{};
     // A launch profile describes intent. Prefer measured calls, then runner events.
-    const charges=[...Object.values(models),record("plan.metrics.json"),record("draft.metrics.json")].filter(m=>m&&!m.cached);
-    vibeUsage(row.dir,charges,JSON.parse(process.env.WS_REVIEW_RATES||"{}"));
-    const priced=charges.filter(m=>Number.isFinite(m.cost)&&m.cost>=0);
-    if(priced.length)r.recordedUSD={amount:priced.reduce((sum,m)=>sum+m.cost,0),priced:priced.length,total:charges.length};
-    if(priced.some(m=>m.estimate))r.recordedUSD.estimated=priced.filter(m=>m.estimate).length;
+    const leads={plan:record("plan.metrics.json"),draft:record("draft.metrics.json")};
+    const charges=[...Object.values(models),...Object.values(leads)].filter(m=>m&&!m.cached);
     // Expose only attributed activity and measured usage, never CLI sessions or prompts.
     const events=new Map(), waves=new Map(), excluded=new Set();
     let wave="finder";
     const locations=new Map();
+    const usage=new Map(), finished=new Map();
     const log=fs.readFileSync(path.join(row.dir,"run-local.log"),"utf8");
     for(const line of log.split("\n")){
+      if(/^\d\d:\d\d:\d\d usage-progress /.test(line)){
+        try{
+          const p=JSON.parse(line.slice(24));
+          const counts=metrics({usage:p});
+          if(typeof p.label==="string" && events.has(p.label) && Object.keys(counts).length)
+            usage.set(p.label,counts);
+        }catch{ /* A write can straddle refreshes. */ }
+        continue;
+      }
       if(/^\d\d:\d\d:\d\d reflect: \d+ candidates? from /.test(line))wave="reflect";
       if(/^\d\d:\d\d:\d\d other bugs: \d+ /.test(line))wave="followup";
       const context=line.match(/^\d\d:\d\d:\d\d (?:reflect: \d+ candidates? from |other bugs: \d+ ).*?: (.+)$/);
@@ -161,6 +183,11 @@ if (key==="active-logs") {
       const ev=line.match(/^(\d\d:\d\d:\d\d) (start|running|done|cached|offline|died) (\S+)/);
       if(!ev)continue;
       const label=["died","offline"].includes(ev[2])?ev[3].replace(/:$/,""):ev[3];
+      if(["start","cached","offline"].includes(ev[2])){
+        usage.delete(label);
+        finished.delete(label);
+      }
+      if(ev[2]==="done")finished.set(label,line.slice(ev[0].length).trim());
       if(!events.has(label))events.set(label,[]);
       if(label.startsWith("judge:") && (ev[2]==="start" || ev[2]==="cached"))waves.set(label,wave);
       events.get(label).push({at:ev[1],event:ev[2]});
@@ -168,13 +195,33 @@ if (key==="active-logs") {
     function metrics(m) {
       const out={};
       for(const k of ["input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens"])
-        if(Number.isFinite(m.usage?.[k]))out[k]=m.usage[k];
+        if(Number.isSafeInteger(m.usage?.[k])&&m.usage[k]>=0)out[k]=m.usage[k];
+      if(Number.isSafeInteger(m.usage?.cache_write_input_tokens)&&m.usage.cache_write_input_tokens>0)
+        out.cache_creation_input_tokens=m.usage.cache_write_input_tokens;
+      const cached=m.usage?.cached_input_tokens;
+      if(m.harness==="codex"&&Number.isSafeInteger(cached)&&cached>=0&&cached<=out.input_tokens){
+        out.cache_read_input_tokens=cached;
+        out.input_tokens-=cached;
+      }
       if(Number.isFinite(m.cost))out.cost=m.cost;
       if(m.estimate)out.estimate=m.estimate;
       if(Number.isFinite(m.elapsed_ms))out.elapsed_ms=m.elapsed_ms;
       return out;
     }
+    // A Vibe export can be ready while the remaining jobs are still running.
+    const pending=r.stages.filter(s=>s.state==="done"&&!models[s.label]&&finished.get(s.label))
+      .map(s=>({label:s.label,model:s.model,harness:"vibe",session:finished.get(s.label)}));
+    vibeUsage(row.dir,[...charges,...pending],JSON.parse(process.env.WS_REVIEW_RATES||"{}"));
+    for(const m of pending)if(m.usage){models[m.label]=m;charges.push(m);}
+    const priced=charges.filter(m=>Number.isFinite(m.cost)&&m.cost>=0);
+    if(priced.length)r.recordedUSD={amount:priced.reduce((sum,m)=>sum+m.cost,0),priced:priced.length,total:charges.length};
+    if(priced.some(m=>m.estimate))r.recordedUSD.estimated=priced.filter(m=>m.estimate).length;
     const packing=record("packing.json");
+    if(Array.isArray(packing?.finders)&&(!r.target||packing.target===r.target.repo+"#"+r.target.number)
+        &&typeof packing.sha==="string"&&packing.sha.startsWith(path.basename(row.dir).split("-").pop())){
+      r.adrs=[...new Set(packing.finders.flatMap(job=>Array.isArray(job?.files)?job.files:[])
+        .filter(f=>typeof f==="string"&&/(?:^|\/)(?:adrs?\/|adr[-_])[^/]*\.(?:mdx?|rst|adoc)$/i.test(f)))];
+    }
     // A judge label identifies only the first basename. These are related
     // candidates, not proof that the judge received any particular one.
     r.candidateContext=[];
@@ -185,6 +232,7 @@ if (key==="active-logs") {
         if(origin==="reflect" && excluded.has(c.file+":"+c.line))continue;
         const item={file:c.file,line:Number.isInteger(c.line)?c.line:null,summary:c.summary,
           finder:source,origin};
+        if([1,2,3].includes(c.effort))item.effort=c.effort;
         for(const [key,value] of Object.entries({check:c.verify_by||c.check,angle:c.angle,band:c.band,
             scenario:c.failure_scenario,mechanism:c.mechanism,trigger:c.trigger,evidence:c.evidence,
             quote:c.quote,proof:c.repro_path,checked:c.checked})){
@@ -216,6 +264,8 @@ if (key==="active-logs") {
       const m=models[key];
       logged.add(key);
       s.events=events.get(s.label)??[];
+      if(s.state!=="cached" && (s.state==="running"||!m?.usage) && !m?.cached)
+        Object.assign(s,usage.get(s.label));
       if(waves.has(s.label)){
         s.wave=waves.get(s.label);
         s.locations=locations.get(s.wave);
@@ -242,9 +292,11 @@ if (key==="active-logs") {
       r.stages.push(measured(label,m,kind));
     }
     for (const kind of ["plan","draft"]) {
-      const m=record(kind+".metrics.json");
+      const m=leads[kind];
       if (m?.model) {
         const stage=measured(kind==="plan"?"Planning":"Drafting",m,kind);
+        const saved=fs.statSync(path.join(row.dir,kind+".metrics.json"),{throwIfNoEntry:false});
+        if(saved)stage.saved=saved.mtimeMs/1000;
         if (kind==="plan") r.stages.unshift(stage); else r.stages.push(stage);
       }
     }
@@ -255,8 +307,8 @@ if (key==="active-logs") {
     }
     r.totals = Object.fromEntries(["confirmed","plausible","refuted","unverified"].filter(k=>Number.isInteger(result?.[k])).map(k=>[k,result[k]]));
     r.bounds=Array.isArray(result?.bounds)?result.bounds:[];
-    judgeCounts(r.stages,result?.group_sizes,log);
-    if(/^\d\d:\d\d:\d\d judge-progress /.test(r.last))r.last=null;
+    judgeCounts(r.stages,result?.group_sizes,log,r.candidateContext);
+    if(/^\d\d:\d\d:\d\d (?:judge|usage)-progress /.test(r.last))r.last=null;
     r.findings=findings(row.dir,record,r.stages,result);
     attributeFindings(r,packing,record("verdicts/group.json")?.groups);
     if(r.findings.length) {

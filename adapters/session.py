@@ -53,6 +53,27 @@ def start_session(address,agent,*prompt):
         if not isinstance(opts,list) or not all(isinstance(s,str) for s in opts):raise ValueError("Invalid options")
         commands[agent].extend(opts)
         prompt=prompt[2:]
+    elif agent in commands and len(prompt)==2 and prompt[0]=="change":
+        from review_options import runner_scripts
+        scripts=runner_scripts(root)
+        brief=subprocess.run([sys.executable,"-IB",str(scripts/"change_flow.py"),"launch",prompt[1]],
+                             cwd=root,capture_output=True,text=True)
+        if brief.returncode:sys.exit(brief.stderr.strip())
+        plan=json.loads(brief.stdout)
+        if (plan.get("harness") or "claude")!=agent:
+            sys.exit("The lead changed. Reopen Changes.")
+        model,effort=plan.get("model"),plan.get("effort")
+        if model:
+            if model.startswith("-") or not model.isprintable():sys.exit("Invalid lead model")
+            commands[agent].extend(["--model",model])
+        if effort:
+            commands[agent].extend({"claude":["--effort",effort],"vibe":["--thinking",effort],
+                                    "codex":["-c","model_reasoning_effort="+json.dumps(effort)]}[agent])
+        prompt=[plan["prompt"]]
+        if scripts!=root/"skills/scripts" and (scripts.parent/"change.md").is_file():
+            # The workspace pin can lag the locally installed runner until its PR merges.
+            section=(scripts.parent/"change.md").read_text().split("## Resume a change\n",1)[1].split("\n## ",1)[0]
+            prompt[0]="Use this installed Resume a change section with skills/change.md.\n"+section+"\n"+prompt[0]
     elif agent=="claude" and len(prompt)==3 and prompt[0]=="review-chat":
         from review_chat import command as chat_command
         commands["claude"]=chat_command(root,prompt[1],prompt[2])
@@ -62,18 +83,21 @@ def start_session(address,agent,*prompt):
         if len(query)>4000 or not query.strip(): sys.exit("Invalid review request")
         opts=json.loads(prefs[0]) if prefs else defaults(root)
         single=re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+#[1-9][0-9]*",query)
-        # The user's own pull request takes the own-PR loop, which review-start.sh refuses.
+        # Only an explicit loop can start edits.
         pr=fix_mode.pull(query) if single else None
         own=bool(pr and fix_mode.own(pr))
         if mode=="fix" and not own:sys.exit("Fix mode takes one pull request of your own, owner/repo#number")
-        if mode=="review" and own:mode="fix"
+        if mode!="fix" and own:
+            from review_options import current_skills
+            if not current_skills(root):sys.exit("Use Review loop for edits or update Skills for read-only review")
         if mode=="fix" and opts.get("head") and opts["head"]!=pr["head"]["sha"]:
             sys.exit("The PR changed. Prefill the latest revision before starting fixes.")
         link_review=mode in ("review","fix")
         words,review_root=prepare(root,opts,batch=not single,launch=True)
         settings="review.json" if review_root and (review_root/"review.json").is_file() else "models.json"
         # Someone else's pull request: review-start.sh works in a box holding a clone the host fetched.
-        if mode in ("review","plan") and pr and not own:
+        if mode in ("review","plan") and own:words.insert(0,"--read-only")
+        if mode in ("review","plan") and pr:
             review=fix_mode.review_box(root,query,pr)
         if mode=="fix":
             fix=fix_mode.prepare(root,pr)

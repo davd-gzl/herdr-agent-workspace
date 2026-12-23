@@ -10,8 +10,9 @@ reader=here/"round.mjs"
 def review_rates():
     # Pass only unit prices, never the workspace file or linked worktree config.
     try:
-        rates=json.loads((root/"workspace.json").read_bytes())["rates"]["review_per_million"]
-        return {model:{k:v for k,v in rate.items() if k in ("in","out","read","write") and type(v) in (int,float) and 0<=v<1e6}
+        books=json.loads((root/"workspace.json").read_bytes())["rates"]
+        rates={**books.get("per_million",{}),**books.get("review_per_million",{})}
+        return {model:{k:v for k,v in rate.items() if k in ("in","out","read","write","write_5m","write_1h") and type(v) in (int,float) and 0<=v<1e6}
                 for model,rate in rates.items() if isinstance(rate,dict)}
     except (OSError,KeyError,ValueError,TypeError,AttributeError):
         return {}
@@ -117,6 +118,29 @@ def source_location(tree,key,row,file,line):
 
 
 
+def lead_usage(directory,phase):
+    import hashlib,time
+    state=Path(os.environ.get("XDG_STATE_HOME") or Path.home()/".local/state")
+    path=state/"herdr-agent-workspace/usage"/hashlib.sha256(os.fsencode(directory.resolve())).hexdigest()
+    try:
+        if path.is_symlink() or path.stat().st_size>4096:return None
+        data=json.loads(path.read_bytes())
+        if data["phase"]!=phase or type(data["pid"])!=int or data["pid"]<=0:return None
+        os.kill(data["pid"],0)
+        return dict(model=data["model"],state="running",started=time.strftime("%H:%M:%S",time.gmtime(data["started"]/1000)),
+            **{k:v for k,v in data["usage"].items() if k in ("input_tokens","output_tokens",
+               "cache_read_input_tokens","cache_creation_input_tokens") and type(v)==int and v>=0})
+    except (KeyError,ValueError,OverflowError,TypeError,AttributeError,OSError):return None
+
+def round_detail(tree,key):
+    detail=json.loads(read(key,tree=tree))
+    draft=lead_usage(tree/key,"drafting")
+    if draft:
+        detail["stages"]=[s for s in detail["stages"] if s["kind"]!="draft"]
+        detail["stages"].append(dict(kind="draft",name="Drafting",label="Drafting",**draft))
+        detail.update(status="running",phase="draft")
+    return detail
+
 def early_page(tree,key,row):
     row["documents"]={}
     if key:
@@ -142,11 +166,16 @@ def early_page(tree,key,row):
                      if isinstance(plan.get(k),(str,bool))}
         row["profile"]=profile.get("name")
         row["round"]=directory.name
+        if row.get("active") and row.get("stage")=="Planning":
+            live=lead_usage(directory,"planning")
+            if live:row["steps"]=[dict(name="Plan",**live)]
         for step in row.get("steps",[]):
+            if step.get("state")=="running":continue
             name="plan.metrics.json" if step["name"]=="Plan" else "design.metrics.json"
             metrics=metadata(name)
             if not metrics:continue
             step["saved"]=(directory/name).stat().st_mtime
+            if isinstance(metrics.get("elapsed_ms"),int):step["elapsed_ms"]=metrics["elapsed_ms"]
             for k in ("harness","attempts","cost","model","effort"):
                 if k in metrics:step[k]=metrics[k]
             usage=metrics.get("usage")
@@ -155,7 +184,26 @@ def early_page(tree,key,row):
                     "cache_creation_input_tokens") if isinstance(usage.get(k),int)}
     return row
 
-if argv==["jobs"] or (len(argv)==4 and argv[0]=="enqueue"):
+if len(argv)==2 and argv[0]=="author":
+    import re
+    if not re.fullmatch(r"[\w-]+/[\w.-]+#[1-9][0-9]*",argv[1]):sys.exit("Invalid PR")
+    sys.path.insert(0,str(here))
+    from review_options import pull_info
+    try:print(json.dumps({"own":pull_info(argv[1])[0]}))
+    except ValueError as error:sys.exit(str(error))
+elif argv[:1]==["changes"]:
+    sys.path.insert(0,str(here))
+    from review_options import runner_scripts
+    script=runner_scripts(root)/"change_flow.py"
+    if not script.is_file():sys.exit("Update workspace Skills to open Changes.")
+    if len(argv)==3 and argv[1]=="status":
+        import re
+        repo,_,number=argv[2].partition("#")
+        if not re.fullmatch(r"[\w-]+/[\w.-]+",repo) or not re.fullmatch("[1-9][0-9]*",number):sys.exit("Invalid PR")
+        os.execvp("gh",["gh","pr","view",number,"--repo",repo,"--json","state,isDraft,headRefOid,reviewDecision,mergeStateStatus"])
+    if argv[1:] not in (["index"],["config"]) and not (len(argv)==3 and argv[1]=="detail"):sys.exit("Unknown change request")
+    os.execv(sys.executable,[sys.executable,"-IB",str(script),*argv[1:]])
+elif argv==["jobs"] or (len(argv)==4 and argv[0]=="enqueue"):
     sys.path.insert(0,str(here))
     from review_options import jobs,enqueue
     try:print(json.dumps(jobs(root) if argv==["jobs"] else enqueue(root,*argv[1:])))
@@ -225,7 +273,7 @@ elif argv in (["live"],["runs"]) or (argv and argv[0].startswith(("early/","tree
                 if row["active"] and row.get("path"):
                     by_path.pop(row["path"],None)
                     try:
-                        detail=json.loads(read(row["path"],tree=tree))
+                        detail=round_detail(tree,row["path"])
                         row["phase"]=detail.get("phase")
                         row["jobs"]=[s for s in detail["stages"] if s["state"]=="running"]
                         row["failed"]=sum(s["state"] in ("died","stopped") for s in detail["stages"])
@@ -266,7 +314,7 @@ elif argv in (["live"],["runs"]) or (argv and argv[0].startswith(("early/","tree
                 sys.exit()
         if len(argv)>1:print(read(key,*argv[1:],tree=tree),end="")
         else:
-            detail=json.loads(read(key,tree=tree))
+            detail=round_detail(tree,key)
             sys.path.insert(0,str(here))
             from review_coverage import finder_topics, fix_summary, launch_info
             launch_info(tree,key,detail)

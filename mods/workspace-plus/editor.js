@@ -2,6 +2,7 @@ import {div,image,svg} from "gpui-kit";
 import {h_flex,v_flex,Input,InputState,Textarea,Popover} from "gpui-base";
 import {theme} from "herdr";
 
+const content=["review_content_finder","Content","Checks claims and rendered pages.","review_finder"];
 const stages=[
   ["orchestrator","Lead","Coordinates the review. Plan and Draft follow this model unless changed."],
   ["review_planner","Plan","Sizes the change and identifies the guarantees to check."],
@@ -14,7 +15,7 @@ const fields={head:"Expected head · 40 hex digits",base:"Base commit · 7–40 
 const copy=o=>JSON.parse(JSON.stringify(o));
 const title=v=>v==="xhigh"?"XHigh":v?v[0].toUpperCase()+v.slice(1):"Auto";
 const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-const lead=k=>["orchestrator","review_planner","review_drafter"].includes(k);
+const lead=(cfg,k)=>(cfg.leadStages||["orchestrator","review_planner","review_drafter"]).includes(k);
 const cross="review_cross_family";
 const rule=()=>div().h(1).flex_none().bg(theme().border);
 const select=(id,label,active,fn)=>h_flex().id(id).flex_none().h(27).items_center().px(8).rounded(6).text_size(12)
@@ -23,7 +24,7 @@ const select=(id,label,active,fn)=>h_flex().id(id).flex_none().h(27).items_cente
 function assignment(cfg,o,k){
   const base=cfg.plans[o.profile||""]||{};
   const own=o.stages?.[k]||base[k];
-  const parent=stages.find(row=>row[0]===k)?.[3]||(k!=="orchestrator"&&lead(k)?"orchestrator":null);
+  const parent=stageList(cfg).find(row=>row[0]===k)?.[3]||(k!=="orchestrator"&&lead(cfg,k)?"orchestrator":null);
   if(!own&&parent)return assignment(cfg,o,parent);
   const key=own?.key||(k==="orchestrator"?o.model:null);
   const m=cfg.models[key];
@@ -35,7 +36,7 @@ function assignment(cfg,o,k){
 // Only inherited stages share a control. A pinned stage stays visible even
 // when it happens to match the lead, because editing the lead won't move it.
 function hasLeadOverrides(cfg,o){
-  return ["review_planner","review_drafter"].some(k=>o.stages?.[k]||cfg.plans[o.profile||""]?.[k]);
+  return (cfg.leadStages||["review_planner","review_drafter"]).filter(k=>k!=="orchestrator").some(k=>o.stages?.[k]||cfg.plans[o.profile||""]?.[k]);
 }
 function roles(cfg,o){
   const r=cfg.plans[o.profile||""]?.[cross]?.roles||[];
@@ -51,14 +52,14 @@ export function modelIcon(model){
   if(/^(zai|glm|zhipu)/.test(id))return svg(path+"zai.svg").text_color(theme().foreground);
   return null;
 }
-function picker(editor,id,label,value,items,selected,apply,style={}){
+export function picker(editor,id,label,value,items,selected,apply,style={}){
   const icon=style.model&&modelIcon(value);
   const t=theme(),open=editor.menu===id;
   const trigger=h_flex().id("select-"+id).w_full().min_w(0).h(27).px(5).gap(4).items_center().rounded(5)
-    .accessibility_label(label+" · "+value).cursor_pointer().hover(e=>e.bg(t.hover))
+    .accessibility_label(label+" · "+value).when(!!style.model,e=>e.tooltip(value)).cursor_pointer().hover(e=>e.bg(t.hover))
     .when(open,e=>e.bg(t.selected))
     .when(!!icon,e=>e.child(icon.size(15).flex_none()))
-    .child(div().min_w(0).flex_1().truncate().text_size(12).text_color(style.ink||t.foreground).child(value))
+    .child(div().min_w(0).flex_1().truncate().text_size(12).text_color(style.ink||t.foreground).child(style.display||value))
     .child(svg("mods/chat/icons/chevron-down.svg").size(12).flex_none().text_color(t.muted));
   const list=v_flex().id("options-"+id).max_h(240).overflow_y_scrollbar().w(style.small?160:294).p(4).rounded(9).border_1().border_color(t.border).bg(t.popover).shadow_lg()
     .child(div().px(9).py(5).text_size(11.5).font_medium().text_color(t.muted).child(label))
@@ -92,13 +93,79 @@ function secondModel(cfg,o,role,key){
   delete o.extra;
   delete o.roles;
   if(next!==inherited){
-    if(next==="both"&&!o.stages)o.extra="mistral";
+    if(!cfg.native&&next==="both"&&!o.stages)o.extra="mistral";
     else o.roles=next;
   }
 }
 
+function stageList(cfg){
+  if(!cfg.stageParents)return cfg.native?[...stages,content]:stages;
+  const known=new Map([...stages,content].map(row=>[row[0],row]));
+  return Object.entries(cfg.stageParents).map(([key,parent])=>{
+    const [,label,tip]=known.get(key)||[key,title(key.replace(/^review_/,"").replaceAll("_"," ")),""];
+    return [key,label,tip||label,parent];
+  });
+}
+export function modelMenu(cfg){
+  const entries=Object.entries(cfg.models);
+  const identity=m=>m.harness+"|"+m.model;
+  const ids=new Map();
+  for(const [id,m] of entries){
+    const k=identity(m);
+    if(!ids.has(k)||(!m.effort&&cfg.models[ids.get(k)].effort))ids.set(k,id);
+  }
+  const canonical=id=>cfg.models[id]?ids.get(identity(cfg.models[id])):id;
+  // Preserve saved IDs when editing effort. Only new choices follow the catalog.
+  const replacements=new Map();
+  for(const [,m] of entries){
+    const next=cfg.models[m.supersededBy];
+    if(next&&identity(next)!==identity(m))replacements.set(identity(m),next);
+  }
+  const models=key=>entries.filter(([id,m])=>{
+    const eligible=p=>p&&(!lead(cfg,key)||p.lead);
+    return canonical(id)===id&&eligible(m)&&!eligible(replacements.get(identity(m)));
+  })
+    .map(([id,m])=>[id,m.model,title(m.harness)]);
+  return {models,canonical};
+}
+export function optionGroup(ui,id,label,values,value,action){
+  return ui.line().gap(3).flex_wrap()
+    .when(!!label,e=>e.child(ui.text(label).font_bold().w(77)))
+    .children(values.map(v=>{
+      const [key,name]=Array.isArray(v)?v:[v,title(v)];
+      return select(id+"-"+key,name,key===value,cx=>action(key,cx));
+    }));
+}
+export function composer(ui,owner,input){
+  const t=theme();
+  return ui.line().child(ui.fill().child(Textarea.new(input).h(50).px(10).py(6).rounded(8)
+    .border_1().border_color(t.input||t.border).bg(t.background).text_size(13))).child(ui.mic(owner,input));
+}
+export function stageToggle(ui,id,label,open,tip,toggle){
+  return ui.text((open?"▾  ":"▸  ")+label).font_bold().id(id).cursor_pointer()
+    .text_color(theme().accent).tooltip(tip).on_click((_,cx)=>{toggle(!open);cx.notify();});
+}
+export function stageTable(ui){
+  return ui.scroll("workflow-models").h_full().min_w(0).gap(3).child(ui.line().px(6).h(28)
+    .child(ui.muted("Stage").w(105)).child(ui.fill().px(5).child(ui.muted("Model")))
+    .child(ui.muted("App").w(61)).child(ui.muted("Effort").w(81))).child(rule());
+}
+export function stageRow(ui,label,model,harness,effort){
+  return ui.line().px(6).h(30).child(label.w(105)).child(ui.fill().child(model))
+    .child(ui.muted(harness?title(harness):"").w(61)).child(div().w(81).child(effort));
+}
+export function effortPicker(editor,id,label,model,display,selected,apply,up=false,automatic="Auto"){
+  const levels=model.levels||model.variants||["low","medium","high","xhigh",...(model.harness==="claude"?["max"]:[])];
+  return picker(editor,id,label+" effort",title(display),
+    [["",automatic],...levels.map(v=>[v,title(v)])],selected||"",apply,{small:true,up});
+}
+export function editorColumns(left,right){
+  return h_flex().flex_1().min_h(0).items_start().gap(16)
+    .child(left).child(div().w(1).h_full().bg(theme().border)).child(right);
+}
+
 export class ReviewEditor{
-  constructor(cx,read,custom,job){
+  constructor(cx,read,custom,job,guarantees){
     this.read=read;
     this.tab="run";this.page=custom?"Advanced":"Coverage";this.menu=null;
     this.inputs={};this.seq=0;
@@ -116,6 +183,7 @@ export class ReviewEditor{
         this.cfg=await read("config");
         this.saved=this.cfg.defaults;
         this.run=copy(job?.options||this.saved);this.defaults=copy(this.saved);
+        if(guarantees){this.run.guarantees=guarantees;this.inputs.guarantees.set_value(guarantees);this.page="Advanced";}
         if(job){
           if(job.plan){
             const {head,scope,width}=job.plan;
@@ -163,6 +231,14 @@ export class ReviewEditor{
   }
   profile(v,cx){
     this.showLeadStages=false;
+    if(v.startsWith("all:")&&!this.saving){
+      const key=v.slice(4),o=this.o;
+      delete this.names[this.tab];
+      o.stages=Object.fromEntries(stageList(this.cfg).map(([role])=>[role,{key}]));
+      o.finders=[];delete o.finderEfforts;o.judgeScope="off";o.roles="off";
+      delete o.extra;delete o.effort;delete o.leadMode;
+      this.check(cx);return;
+    }
     if(this.saving)return;
     if(v.startsWith("saved:")){
       const name=v.slice(6),options=copy(this.profiles[name]);
@@ -172,9 +248,9 @@ export class ReviewEditor{
       this.check(cx);
       return;
     }
-    if(!this.names[this.tab]&&v===(this.o.profile||""))return;
+    if(!this.names[this.tab]&&v===(this.o.profile||"")&&!this.cfg.native)return;
     delete this.names[this.tab];
-    for(const k of ["stages","roles","extra","model","harness","effort"])delete this.o[k];
+    for(const k of ["finderEfforts","finders","judgeScope","leadMode","stages","roles","extra","model","harness","effort"])delete this.o[k];
     this.set("profile",v,cx);
   }
   check(cx){
@@ -231,12 +307,7 @@ export class ReviewEditor{
     const o=this.o,run=this.tab==="run",base=this.saved,custom=!!(o.stages||o.roles);
     const changed=!eq(o,base);
     const a=k=>assignment(cfg,o,k);
-    const group=(id,label,values,value,action)=>line().gap(3).flex_wrap()
-      .when(!!label,e=>e.child(text(label).font_bold().w(77)))
-      .children(values.map(v=>{
-        const [key,name]=Array.isArray(v)?v:[v,title(v)];
-        return select(id+"-"+key,name,key===value,cx=>action(key,cx));
-      }));
+    const group=(...args)=>optionGroup(ui,...args);
     const choices=(id,label,values)=>group(id,label,values,o[id]||"",(v,cx)=>this.set(id,v,cx));
     const layout=v_flex().flex_1().min_h(0).gap(9);
     const job=run&&owner.p?.job,plan=job?.plan;
@@ -256,20 +327,30 @@ export class ReviewEditor{
       if(why)banner.child(paragraph(why).text_size(13));
       if(job.log&&job.reason!=="own")banner.child(muted("Runner log · "+job.log));
       layout.child(banner);
-    }else if(run)layout.child(line().child(fill().child(Textarea.new(owner.input).h(50).px(10).py(6).rounded(8).border_1().border_color(t.input||t.border).bg(t.background).text_size(13))).child(mic(owner,owner.input)));
+    }else if(run)layout.child(composer(ui,owner,owner.input));
     else layout.child(muted("Applies to new reviews launched with ws-session. Workspace models and open reviews stay unchanged."));
     const name=this.names[this.tab],current=name?"saved:"+name:o.profile||"";
+    if(name&&cfg.changed?.includes(name))layout.child(text("Workspace models changed or this profile predates model tracking. Check the assignments before reuse.").text_color(t.blocked));
     const profiles=Object.keys(cfg.plans).map(k=>[k,k?title(k):"Workspace","Built-in"]);
-    for(const key of Object.keys(this.profiles).sort())profiles.push(["saved:"+key,key,"Saved"]);
-    const label=name?name+(eq(this.reusable(),this.profiles[name])?"":" · edited"):title(o.profile||"Workspace");
+    for(const key of Object.keys(this.profiles).sort())profiles.push(["saved:"+key,key,cfg.changed?.includes(key)?"Check models":"Saved"]);
+    const {models,canonical}=modelMenu(cfg);
+    const rows=stageList(cfg);
+    const legacy=!!(o.model||o.harness);
+    const native=cfg.native&&!legacy;
+    if(native)for(const [id,name,app] of models("orchestrator"))profiles.push(["all:"+id,name,"All stages · "+app]);
+    const allKeys=native&&o.stages&&rows.map(([key])=>o.stages[key]?.key);
+    const unified=allKeys?.[0]&&new Set(allKeys).size===1&&roles(cfg,o)==="off"&&o.judgeScope==="off"&&
+      !(o.finders??cfg.plans[o.profile||""]?.finders??[]).length&&!o.stages?.review_third_finder;
+    const label=name?name+(eq(this.reusable(),this.profiles[name])?"":" · edited"):unified?cfg.models[allKeys[0]]?.model+" · all":title(o.profile||"Workspace")+(o.stages?" · edited":"");
     const profileRow=line().flex_wrap().child(muted("Profile").w(69))
-      .child(div().w(172).child(picker(this,"profile","Review profile",label,profiles,current,(v,cx)=>this.profile(v,cx))))
+      .child(div().w(172).child(picker(this,"profile","Review profile",label,profiles,unified&&!name?"all:"+allKeys[0]:current,(v,cx)=>this.profile(v,cx),{note:native?"All stages uses one model and disables extra passes.":""})))
       .child(select("add-profile","+ Profile",this.naming,cx=>{
         if(this.saving)return;
         this.naming=!this.naming;this.profileError="";this.menu=null;
         if(this.naming){this.profileName.set_value("");this.profileName.focus();}
         cx.notify();
       })).child(fill());
+    const basePlan=cfg.plans[o.profile||""]||{};
     layout.child(profileRow
       .child(choices("estimate","Ask above",[["5","$5"],["10","$10"],["20","$20"],["30","$30"],["","$50 default"]]))
       .when(changed,e=>e.child(select("reset",run?"Use defaults":"Revert changes",false,cx=>{
@@ -283,31 +364,21 @@ export class ReviewEditor{
       .child(button("create-profile","Save profile",(_,cx)=>this.createProfile(cx),true,!this.valid||this.saving||!this.profileName.value().trim()))
       .child(button("cancel-profile","Cancel",(_,cx)=>{this.naming=false;cx.notify();},false,this.saving))
       .child(fill().child(paragraph(this.profileError||"Saves models, coverage and estimate. PRs, pins and paths stay in this review.").text_size(12).text_color(this.profileError?t.blocked:t.muted))));
-    const columns=h_flex().flex_1().min_h(0).items_start().gap(16);
-    const left=scroll("workflow-models").h_full().min_w(0).gap(3);
+    const left=stageTable(ui);
     const role=roles(cfg,o),finding=role==="finder"||role==="both",judging=role==="judge"||role==="both";
-    const legacy=!!(o.model||o.harness);
     const missingLead=!a("orchestrator").key;
-    // A saved profile can pin effort. Keep its value, but list its model just once.
-    const entries=Object.entries(cfg.models);
-    const identity=m=>m.harness+"|"+m.model;
-    const ids=new Map();
-    for(const [id,m] of entries){
-      const k=identity(m);
-      if(!ids.has(k)||(!m.effort&&cfg.models[ids.get(k)].effort))ids.set(k,id);
-    }
-    const canonical=id=>cfg.models[id]?ids.get(identity(cfg.models[id])):id;
-    const models=key=>entries.filter(([id,m])=>canonical(id)===id&&(!lead(key)||m.lead))
-      .map(([id,m])=>[id,m.model,title(m.harness)]);
-    left.child(line().px(6).h(28).child(muted("Stage").w(105)).child(fill().px(5).child(muted("Model")))
-      .child(muted("App").w(61)).child(muted("Effort").w(81))).child(rule());
     if(legacy)left.child(select("clear-legacy","Clear legacy settings to edit stages",false,cx=>{
       delete o.model;delete o.harness;this.check(cx);
     }));
-    const pinned=legacy||hasLeadOverrides(cfg,o);
+    let judgeSettings;
+    // A blanket selection pins every role for the runner. Keep the shared
+    // control until Plan or Draft actually differs from the lead.
+    const linked=unified&&["review_planner","review_drafter"].every(k=>o.stages[k]&&eq(o.stages[k],o.stages.orchestrator));
+    const pinned=legacy||(!linked&&hasLeadOverrides(cfg,o));
     const separate=pinned||this.showLeadStages;
-    for(const [key,label,desc,parent] of stages){
-      if(!separate&&(key==="review_planner"||key==="review_drafter"))continue;
+    for(const [key,label,desc,parent] of rows){
+      if(!separate&&key!=="orchestrator"&&lead(cfg,key))continue;
+      if(key==="review_content_finder"&&this.page!=="Advanced"&&!basePlan[key]&&(!o.stages?.[key]||unified))continue;
       const m=a(key),def=assignment(cfg,base,key),edited=!eq(m,def);
       const needsLead=key==="orchestrator"&&missingLead;
       const upper=key==="review_drafter"||key==="review_verifier"||key==="review_reflector";
@@ -316,38 +387,41 @@ export class ReviewEditor{
       const from=assignment(cfg,inherited,key),current=canonical(m.key);
       const options=models(key);
       if(!from.key&&key!=="orchestrator")options.unshift(["inherit","Use session",""]);
-      else if(o.stages?.[key]&&!cfg.plans[o.profile||""]?.[key]&&(parent||lead(key)&&key!=="orchestrator"))
+      else if(o.stages?.[key]&&!cfg.plans[o.profile||""]?.[key]&&(parent||lead(cfg,key)&&key!=="orchestrator"))
         options.unshift(["inherit","Follow "+(key==="review_reflector"?"Judge":"Lead"),""]);
       const ink=needsLead?t.blocked:edited?t.accent:t.foreground;
       const sharedLead=key==="orchestrator"&&!pinned;
-      const stage=sharedLead?text(separate?"▾  Lead":"▸  Plan + Draft").font_bold()
-        .id("lead-stages").cursor_pointer().text_color(t.accent)
-        .tooltip(separate?"Use one control for Plan and Draft":"Set Plan and Draft separately")
-        .on_click((_,cx)=>{this.showLeadStages=!separate;this.menu=null;cx.notify();}):
-        text(label).font_bold().tooltip(desc);
-      const row=line().px(6).h(30).child(stage.w(105));
-      if(legacy)row.child(fill().truncate().child(m.model));
-      else row.child(fill().child(picker(this,"model-"+key,sharedLead&&!separate?"Plan + Draft model":label+" model",needsLead?"Choose lead":m.model,
+      const stage=sharedLead?stageToggle(ui,"lead-stages",separate?"Lead":"Plan + Draft",separate,
+        separate?"Use one control for Plan and Draft":"Set Plan and Draft separately",
+        open=>{this.showLeadStages=open;this.menu=null;}):text(label).font_bold().tooltip(desc);
+      const applyLead=()=>{
+        if(!linked||!sharedLead||separate)return;
+        for(const role of ["review_planner","review_drafter"]){
+          const source=o.stages?.orchestrator||(basePlan[role]?basePlan.orchestrator:null);
+          updateStage(o,role,source?{...source}:null);
+        }
+      };
+      const control=legacy?text(m.model).truncate():picker(this,"model-"+key,sharedLead&&!separate?"Plan + Draft model":label+" model",needsLead?"Choose lead":m.model,
         options,current||"inherit",(id,cx)=>{
           if(id===(current||"inherit"))return;
           updateStage(o,key,id==="inherit"||id===canonical(from.key)?null:{key:id});
           if(key==="review_finder")delete o.effort;
+          applyLead();
+          if(lead(cfg,key))delete o.leadMode;
           this.check(cx);
-        },{model:true,ink,up:upper,note:edited&&def.model!==m.model?"Saved · "+def.model:""})));
-      row.child(muted(title(m.harness)).w(61));
+        },{model:true,ink,up:upper,note:edited&&def.model!==m.model?"Saved · "+def.model:""});
+      let effort;
       const model=cfg.models[current],finder=key==="review_finder";
       if(!model||legacy||model.effort&&!cfg.prefill){
-        row.child(muted(title(m.effort)).w(81).px(5));
+        effort=muted(title(m.effort)).px(5);
       }else{
-        const levels=model.variants||["low","medium","high","xhigh",...(m.harness==="claude"?["max"]:[])];
         const explicit=(finder&&o.effort)||o.stages?.[key]?.effort||(!cfg.prefill&&cfg.models[m.key]?.effort);
         const auto={...o};
         if(finder)delete auto.effort;
         if(auto.stages?.[key])updateStage(auto,key,from.key===current?null:{key:current});
         const inheritedEffort=assignment(cfg,auto,key).effort;
         const automatic=inheritedEffort==="Auto"?"Auto":"Auto · "+title(inheritedEffort);
-        row.child(div().w(81).child(picker(this,"effort-"+key,sharedLead&&!separate?"Plan + Draft effort":label+" effort",title(m.effort),
-          [["",automatic],...levels.map(v=>[v,title(v)])],explicit||"",(v,cx)=>{
+        effort=effortPicker(this,"effort-"+key,sharedLead&&!separate?"Plan + Draft":label,model,m.effort,explicit,(v,cx)=>{
             if(v===(explicit||""))return;
             if(finder)delete o.effort;
             if(finder&&["medium","high","xhigh"].includes(v)){
@@ -355,12 +429,62 @@ export class ReviewEditor{
               if(o.stages?.[key])updateStage(o,key,from.key===current?null:{key:current});
             }else if(v)updateStage(o,key,{key:current,effort:v});
             else if(o.stages?.[key])updateStage(o,key,auto.stages?.[key]);
+            applyLead();
             this.check(cx);
-          },{small:true,up:upper})));
+          },upper,automatic);
       }
-      left.child(row);
+      left.child(stageRow(ui,stage,control,m.harness,effort));
       if(!finder&&key!=="review_verifier")continue;
+      if(unified&&this.page!=="Advanced")continue;
       const which=finder?"finder":"judge",active=finder?finding:judging,other=finder?judging:finding;
+      if(native){
+        const judge="review_second_judge";
+        const list=o.finders??(o.stages?.review_third_finder?[o.stages.review_third_finder.key]:basePlan.finders||[]);
+        const scope=o.judgeScope||basePlan[judge]?.scope||(judging?"critical":"off");
+        const second=finder?(finding?a(cross).key:null):scope==="off"?null:a(judge).key||(judging?a(cross).key:null);
+        const extraRow=(id,label,chosen,available,apply,stage)=>{
+          const model=cfg.models[chosen],value=canonical(chosen);
+          const control=picker(this,id,label,model?.model||"Off",[["","Off"],...available],value||"",apply,
+            {model:true,ink:model?t.accent:t.muted,up:!finder});
+          const selected=stage?o.stages?.[stage]?.effort:o.finderEfforts?.[chosen];
+          const level=selected||model?.effort||basePlan[stage]?.effort||"Auto";
+          const effortControl=model?effortPicker(this,id+"-effort",label,model,level,selected,(effort,cx)=>{
+              if(stage)updateStage(o,stage,{key:chosen,...(effort?{effort}:{})});
+              else{
+                o.finders=[...list];o.finderEfforts??={};
+                if(effort)o.finderEfforts[chosen]=effort;else delete o.finderEfforts[chosen];
+              }
+              this.check(cx);
+            },!finder):muted("");
+          left.child(stageRow(ui,muted(label),control,model?.harness,effortControl));
+        };
+        const available=models(cross).filter(([,model])=>model!==m.model);
+        extraRow("second-"+which,finder?"↳ second finder":"↳ second judge",second,available.filter(([id])=>!finder||!list.map(canonical).includes(id)),(id,cx)=>{
+          if(id===(canonical(second)||""))return;
+          if(finder){
+            secondModel(cfg,o,which,id);
+            if(!id){o.finders=[];delete o.finderEfforts;}
+          }else{
+            updateStage(o,judge,id?{key:id}:null);
+            o.judgeScope=id?(scope==="off"?"critical":scope):"off";
+          }
+          this.check(cx);
+        },finder?cross:judge);
+        if(!finder&&second)judgeSettings=group("judgeScope","Checks",[["critical","Critical batches"],["all","All code batches"]],scope,(v,cx)=>this.set("judgeScope",v,cx));
+        if(finder&&second){
+          for(const [i,chosen] of (list.length&&this.page!=="Advanced"?list:[...list,null]).entries()){
+            const choices=available.filter(([id])=>id!==canonical(second)&&(!list.map(canonical).includes(id)||id===canonical(chosen)));
+            if(!chosen&&!choices.length)continue;
+            extraRow("extra-"+i,i===0?"↳ third finder":chosen?"↳ finder "+(i+3):"+ Finder",chosen,choices,(id,cx)=>{
+              if(id===(canonical(chosen)||""))return;
+              if(o.finderEfforts)delete o.finderEfforts[chosen];
+              o.finders=[...list];o.finders.splice(i,1,...(id?[id]:[]));
+              updateStage(o,"review_third_finder",null);this.check(cx);
+            });
+          }
+        }
+        continue;
+      }
       const extra=a(cross),name=finder?"Second finder":"Second judge";
       const note=other?"Also changes the second "+(finder?"judge":"finder")+". Off disables only this role.":
         finder?"Another model looks for missed issues.":"Checks critical code batches independently.";
@@ -398,9 +522,15 @@ export class ReviewEditor{
     const second=a(cross).model,first=a("review_finder").model;
     if((finding&&first===second)||(judging&&a("review_verifier").model===second)||(third&&[first,second].includes(third)))
       left.child(paragraph("A model is repeated across passes. Choose another model for an independent check.").text_color(t.blocked));
+    const levels=cfg.models[a("review_finder").key]?.variants;
+    const riskLabel=(level)=>{
+      const ranks=["low","medium","high","xhigh","max"];
+      const actual=levels?.length?levels.find(v=>ranks.indexOf(v)>=ranks.indexOf(level))||levels[levels.length-1]:level;
+      return actual==="xhigh"?"Extra high":title(actual);
+    };
     if(automatic&&!legacy)left.child(rule())
       .child(paragraph(a("review_finder").effort==="Auto"?
-        "Finder effort by risk  ·  Cold → Medium    Warm → High    Hot → Extra high":
+        `Finder effort by risk  ·  Cold → ${riskLabel("medium")}    Warm → ${riskLabel("high")}    Hot → ${riskLabel("xhigh")}`:
         "All bundles use "+title(a("review_finder").effort)+" effort.").text_size(12).text_color(t.muted));
     else left.child(rule())
       .child(paragraph((o.scope?title(scope):"Auto scope")+"  ·  "+(o.width?title(width):"Auto focus")+
@@ -409,7 +539,7 @@ export class ReviewEditor{
     const right=v_flex().flex_1().h_full().min_w(0).min_h(0).gap(7);
     right.child(group("page","",["Coverage","Advanced"],this.page,(v,cx)=>{this.page=v;this.menu=null;cx.notify();})).child(rule());
     const body=scroll("review-"+this.page).gap(6);
-    const coverage={lean:"Critical issues and warnings only.",normal:"Checks the diff and keeps all finding types.",full:"Existing finders also check craft, written claims and rendered pages."};
+    const coverage={lean:"Critical issues and warnings only.",normal:"Checks the diff, including changed docs and architecture decisions (ADRs).",full:"Adds craft, written claims and rendered pages to the same finders."};
     const description=coverage[o.scope]||"The planner sets scope and focus from the diff.";
     const focus=o.width&&Number.isFinite(size)?" About "+size+" lines per bundle.":"";
     if(this.page==="Coverage"){
@@ -426,7 +556,7 @@ export class ReviewEditor{
           description+focus).text_size(12).text_color(t.muted).tooltip((cfg.angles[scope]||[]).join(", ")));
     }else{
       if(automatic&&!legacy){
-        body.child(choices("leadMode","Plan + Draft",[["","Default"],["reuse","Reuse lead"],["separate","Separate"]]))
+        body.when(a("review_planner").harness==="claude"&&a("review_planner").model===a("review_drafter").model,e=>e.child(choices("leadMode","Plan + Draft",[["","Default"],["reuse","Reuse lead"],["separate","Separate"]])))
           .child(choices("reflection","Reflect",[["","Default"],["auto","If needed"],["always","Always"]])).child(rule());
       }
       if(run){
@@ -444,20 +574,22 @@ export class ReviewEditor{
       body.child(paragraph("Spend and design exceptions require confirmation in chat. Publishing stays separate.").text_size(12).text_color(t.muted));
       if(this.valid)body.child(paragraph("/ws:review "+this.args.join(" ")+" "+(ref||"<PR>")).text_size(12));
     }
-    if(this.page==="Coverage"&&(third||judging)){
+    if(judgeSettings)body.child(rule()).child(judgeSettings);
+    if(!native&&this.page==="Coverage"&&(third||judging)){
       body.child(rule());
       if(third)body.child(paragraph("The third finder checks both angles once per bundle.").text_size(12).text_color(t.muted));
       if(judging)body.child(paragraph(finding?"Critical batches get a second judge using the second finder’s model.":"The second judge checks critical batches only.").text_size(12).text_color(t.muted));
     }
-    layout.child(columns.child(left).child(div().w(1).h_full().bg(t.border)).child(right.child(body))).child(rule());
+    layout.child(editorColumns(left,right.child(body))).child(rule());
     const issue=this.problem||(run&&owner.query.length>4000?"Use at most 4,000 characters.":run&&batch&&Object.keys(fields).some(k=>o[k])?"Commit pins and paths require one PR.":"");
-    const hint=issue||this.message||(job?.own&&job.state!=="decision"?"Prefill only plans. Start fixes opens Claude Code and can edit your branch across rounds.":"")||(automatic&&run?(job?(job.state==="decision"?"Resolve the hold in chat. Approval stays separate.":"Changes apply to this PR only. Start checks the revision and budget again."):"Prefill runs the planner only. Open Reviews to edit and start when ready."):"")||(o.estimate?"Plan first · ask above $"+o.estimate+" per PR or if unpriced":"Ask above $50 projected per PR or if unpriced")+(batch&&run?"  ·  Confirm the list in chat":"");
+    const hint=issue||this.message||(job?.own&&job.state!=="decision"?"Your PR · Prefill only plans. Review loop can edit your branch across rounds.":"")||(automatic&&run?(job?(job.state==="decision"?"Resolve the hold in chat. Approval stays separate.":"Changes apply to this PR only. Start checks the revision and budget again."):"Prefill runs the planner only. Open Reviews to edit and start when ready."):"")||(o.estimate?"Plan first · ask above $"+o.estimate+" per PR or if unpriced":"Ask above $50 projected per PR or if unpriced")+(batch&&run?"  ·  Confirm the list in chat":"");
     const footer=line().child(fill().child(paragraph(hint).text_size(12).text_color(issue?t.blocked:t.muted)));
     if(run){
       const disabled=owner.started||!this.validated(batch)||!local||!!owner.voice||!owner.query.trim()||owner.query.length>4000;
       const start=mode=>(_,cx)=>owner.start(mode,ref,batch,cx);
       if(!job||job.state==="failed"||job.own&&job.state==="ready")footer.child(button("plan",automatic?job&&job.reason!=="own"?job.stale||job.own&&job.state==="ready"?"Plan latest revision":"Retry plan":"Prefill":"Preview plan",start("plan"),false,disabled).tooltip("Ctrl Shift Enter"));
-      if(job?.reason!=="design"&&!job?.stale)footer.child(button("launch",batch?"Choose PRs":job?.own?"Start fixes":"Start review",start("review"),true,disabled).tooltip("Ctrl Enter"));
+      if(automatic&&ref&&(!job||job.own&&!job.stale&&job.reason!=="design"))footer.child(button("loop","Review loop",start("loop"),false,disabled).tooltip("Your PR only · edit and recheck the branch"));
+      if(job?.reason!=="design"&&!job?.stale)footer.child(button("launch",batch?"Choose PRs":"Start review",start("review"),true,disabled).tooltip("Ctrl Enter"));
     }else footer.child(button("save-defaults","Save defaults",(_,cx)=>this.save(cx),true,this.naming||!this.valid||this.saving||eq(this.saved,o)));
     return layout.child(footer);
   }
